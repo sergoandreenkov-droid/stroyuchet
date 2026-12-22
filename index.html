@@ -379,7 +379,7 @@ tr.day-sep td{background:var(--hover);font-weight:700;font-size:12px;color:var(-
 </style>
 <style>/*scrollfix2-v18*/html{height:auto;min-height:100%;overflow:visible}body{height:auto;min-height:100%;overflow-x:hidden}</style>
 </head>
-<body>
+<body><div id="suProbeState" hidden style="position:fixed;right:12px;left:12px;bottom:96px;z-index:99999;padding:10px;background:#124d46;color:white;text-align:center;border-radius:12px;pointer-events:none" role="status"></div>
 <header>
   <h1><svg viewBox="0 0 300 60" style="height:30px;width:auto" role="img" aria-label="СтройУчёт MAX" xmlns="http://www.w3.org/2000/svg"><g transform="translate(0,5) scale(0.5)"><path d="M18 51A32 32 0 0 1 82 51Z" fill="#fff"/><path d="M50 24.2c-1.6 0-2.9 1.2-2.9 2.7V44h5.8V26.9c0-1.5-1.3-2.7-2.9-2.7z" fill="#bcd2ec"/><rect x="44.5" y="15" width="11" height="13" rx="3.4" fill="#fff"/><rect x="14" y="47" width="72" height="11" rx="5.5" fill="#fff"/><circle cx="76" cy="76" r="20" fill="#dd6b20"/><path d="M67 76.5l5.8 6.2 12.6-14" stroke="#fff" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="64" y="34" font-family="Arial, Helvetica, sans-serif" font-size="26" font-weight="700" fill="#ffffff">СтройУчёт</text><text x="64" y="50" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="600" letter-spacing="2" fill="#f6ad55">MAX</text></svg></h1>
   <div class="header-right">
@@ -831,7 +831,23 @@ tr.day-sep td{background:var(--hover);font-weight:700;font-size:12px;color:var(-
     </div>
     <div class="card">
       <h2>☁️ Синхронизация (Supabase)</h2>
-      <div id="syncStatusBox"></div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0">
+        <button type="button" class="btn btn-primary btn-sm" id="suAuthIn">Войти в облако</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="suAuthOut" hidden>Выйти из облака</button>
+        <small id="suAuthStatus" role="status"></small>
+      </div>
+      <dialog id="suLogin" style="width:min(390px,92vw);border:1px solid var(--border);border-radius:18px;background:var(--card,#fff);color:var(--text);padding:22px;margin:auto">
+        <form id="suLoginForm" method="dialog" style="display:grid;gap:14px">
+          <strong style="font-size:20px">СтройУчёт · Вход в облако</strong>
+          <small>v19-secure · Работа с Supabase доступна только директору. Введите данные своей учётной записи.</small>
+          <label>Электронная почта<input id="suEmail" type="email" autocomplete="username" autocapitalize="none" required style="width:100%"></label>
+          <label>Пароль<input id="suPassword" type="password" autocomplete="current-password" required style="width:100%"></label>
+          <div id="suLoginMsg" role="alert"></div>
+          <button class="btn btn-primary" type="submit" id="suLoginGo">Войти</button>
+          <button class="btn btn-ghost" type="button" id="suLoginLater">Продолжить локально</button>
+        </form>
+      </dialog>
+<div id="syncStatusBox"></div>
       <div class="form-field" style="margin-top:10px">
         <label>Project URL</label>
         <input id="syncUrl" placeholder="https://xxxxx.supabase.co" autocomplete="off">
@@ -2027,10 +2043,228 @@ let syncClientUrl='', syncClientKey='';
 let syncPullTimer=null;
 let realtimeChannel=null;
 
-function syncIsOn(){ return !!(DB.settings.syncEnabled && DB.settings.supabaseUrl && DB.settings.supabaseKey); }
+const suCloud='https://qamwdpheeninsdrfigvk.supabase.co';
+let suAuthorized=null,suChecking=false,suBooted=false,suPendingEnable=false;
+const suEl=id=>document.getElementById(id);
+function suAllowed(){return !!sb && suAuthorized===sb && [suCloud,suCloud+'/'].includes(DB.settings.supabaseUrl) && DB.settings.supabaseKey===syncClientKey}
+function suConfigured(){return [suCloud,suCloud+'/'].includes(DB.settings.supabaseUrl) && !!DB.settings.supabaseKey}
+function suShowLogin(msg=''){
+  const dlg=suEl('suLogin');
+  if(!dlg)return;
+  suEl('suLoginMsg').textContent=msg;
+  if(!dlg.open)dlg.showModal();
+}
+function suStatus(){
+  if(!suEl('suAuthStatus'))return;
+  suEl('suAuthStatus').textContent=suAllowed()?'Вход подтверждён · v19-secure':'Облако требует входа · v19-secure';
+  suEl('suAuthIn').hidden=suAllowed();suEl('suAuthOut').hidden=!suAllowed();
+}
+function suStop(){
+  suAuthorized=null;syncStopAutoPull();syncUnsubscribeRealtime();syncStartupPullDone=false;
+  clearTimeout(syncWake);syncWake=null;
+  suClearMedia();updateSyncUI();
+}
+async function suSignOut(){
+  const client=sb;
+  suStop();
+  if(client){
+    const {error}=await client.auth.signOut({scope:'local'});
+    if(error){suShowLogin('Не удалось завершить сеанс. Повторите при подключении к сети.');return}
+  }
+  suShowLogin('Обмен приостановлен. Локальные записи остались на устройстве.');
+}
+async function suLogin(interactive=false){
+  if(suChecking||suAllowed())return;
+  if(!suConfigured()||!syncInitClient()){suShowLogin('Проверьте адрес облака и настройки синхронизации.');return}
+  const client=sb;suChecking=true;
+  const go=suEl('suLoginGo');go.disabled=true;
+  try{
+    if(interactive){
+      const email=suEl('suEmail').value.trim(),password=suEl('suPassword').value;
+      suEl('suPassword').value='';suEl('suLoginMsg').textContent='Проверка доступа…';
+      const {error}=await client.auth.signInWithPassword({email,password});
+      if(error){suShowLogin('Не удалось войти. Проверьте почту, пароль и подключение.');return}
+    }
+    const {data,error}=await client.auth.getSession();
+    if(error||!data.session){suShowLogin();return}
+    const allowed=await client.rpc('su_owner_v1');
+    if(allowed.error)throw allowed.error;
+    if(allowed.data!==true){
+      await client.auth.signOut({scope:'local'});
+      suShowLogin('У этой учётной записи нет доступа к СтройУчёту.');return;
+    }
+    if(sb!==client||!suConfigured())return;
+    suAuthorized=client;suEl('suLogin').close();updateSyncUI();
+    suScanMedia(document);
+    if(typeof photoAutoTried!=='undefined'&&Date.now()<Date.parse('2026-12-23T22:00:00Z'))photoAutoTried=true;
+    if(suPendingEnable){suPendingEnable=false;await syncEnable();if(typeof syncFinishPhoneConnect==="function")await syncFinishPhoneConnect()}
+    else if(DB.settings.syncEnabled)syncAutoStart();
+    showToast('Вход в облако подтверждён');
+    suTestDevice(client).catch(()=>suTestStatus('Проверка облака прервана. Повторите вход.'));
+  }catch(e){
+    if(!suAllowed())suShowLogin('Нет подтверждения от Supabase. Проверьте интернет и повторите вход.');
+    else showToast('Вход выполнен. Проверьте состояние обмена.');
+  }finally{suChecking=false;go.disabled=false}
+}
+function suMount(){
+  if(suBooted)return;suBooted=true;
+  const dlg=suEl('suLogin');document.body.appendChild(dlg);
+  dlg.onclose=()=>{suEl('suPassword').value=''};
+  suEl('suLoginLater').onclick=()=>dlg.close();
+  suEl('suLoginForm').onsubmit=e=>{e.preventDefault();suLogin(true)};
+  suEl('suAuthOut').onclick=suSignOut;
+  suEl('suAuthIn').onclick=()=>suShowLogin();
+  suWatchMedia();suStatus();
+  window.addEventListener('online',()=>{if(!suAllowed()&&suConfigured()&&DB.settings.syncEnabled)suLogin()});
+  if(suConfigured()&&DB.settings.syncEnabled)suLogin();
+}
+// Keep canonical URLs in the DB. Only render authenticated downloads in memory.
+const suBlobs=new Map();
+function suFilePath(src){
+  const base=suCloud+'/storage/v1/object/public/stroyuchet/';
+  if(typeof src!=='string'||!src.startsWith(base))return '';
+  try{
+    const path=decodeURIComponent(src.slice(base.length).split(/[?#]/)[0]);
+    return path.split('/').some(x=>!x||x==='..'||x==='.')?'':path;
+  }catch{return ''}
+}
+async function suMediaURL(src){
+  const path=suFilePath(src);
+  if(!path)return src;
+  if(!suAllowed())throw Error('Требуется вход');
+  if(!suBlobs.has(path)){
+    const client=sb;
+    const request=client.storage.from('stroyuchet').download(path).then(({data,error})=>{
+      if(error||!data||client!==suAuthorized||suBlobs.get(path)!==request)throw Error('Файл недоступен');
+      return URL.createObjectURL(data);
+    }).catch(err=>{if(suBlobs.get(path)===request)suBlobs.delete(path);throw err});
+    suBlobs.set(path,request);
+  }
+  return suBlobs.get(path);
+}
+function suClearMedia(){
+  for(const job of suBlobs.values())job.then(u=>URL.revokeObjectURL(u)).catch(()=>{});
+  suBlobs.clear();
+  document.querySelectorAll('[data-su-file]').forEach(el=>{
+    const attr=el.tagName==='A'?'href':'src';
+    el.removeAttribute(attr);
+  });
+}
+const suSources=new WeakMap();
+function suBindMedia(el){
+  const attr=el.tagName==='A'?'href':'src',v=el.getAttribute(attr);
+  if(v?.startsWith('blob:'))return;
+  const raw=v||suSources.get(el);
+  if(!suFilePath(raw))return;
+  suSources.set(el,raw);el.dataset.suFile='1';
+  if(v)el.removeAttribute(attr);
+  if(!suAllowed())return;
+  suMediaURL(raw).then(url=>{
+    if(el.isConnected&&suSources.get(el)===raw&&!el.hasAttribute(attr)&&suAllowed())el.setAttribute(attr,url);
+  }).catch(()=>{});
+}
+function suScanMedia(root){
+  const sel='img[src],iframe[src],a[href],[data-su-file]';
+  if(root.matches?.(sel))suBindMedia(root);
+  root.querySelectorAll?.(sel).forEach(suBindMedia);
+}
+function suWatchMedia(){
+  new MutationObserver(list=>{
+    for(const m of list){
+      if(m.type==='attributes'){if(m.target.matches('img,iframe,a'))suBindMedia(m.target)}
+      else for(const node of m.addedNodes)if(node.nodeType===1)suScanMedia(node);
+    }
+  }).observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:['src','href']});
+}
+function suTestStatus(text){
+  const el=suEl('suProbeState');
+  if(el){el.hidden=false;el.textContent=text}
+}
+// A single, time-limited migration check. No local work collection is used.
+async function suTestDevice(client){
+  const id='su_probe_fa531bf3112addb5cc50',me='iphone',peer=me==='mac'?'iphone':'mac';
+  if(Date.now()>Date.parse('2026-12-23T22:00:00Z'))return;
+  const read=async key=>{
+    const {data,error}=await client.from('sync_data').select('payload,version').eq('object_id',id).eq('collection',key).maybeSingle();
+    if(error)throw error;
+    return data?.payload;
+  };
+  const gate=await read('gate');
+  if(!gate||gate.run!==id||Date.parse(gate.until)<=Date.now())return;
+  const path=k=>'su-probe/'+id+'/'+k+'.jpg',store=client.storage.from('stroyuchet');
+  const report=async(state,version)=>{
+    if(!suAllowed()||client!==sb)throw Error('session');
+    const payload={state,cleaned:version===5,volume:me==='mac'?0.18:0.22,unit:'т',photo:path(me),build:'v19-secure',standalone:!!(navigator.standalone||matchMedia('(display-mode: standalone)').matches)};
+    const {error,data}=await client.from('sync_data').update({payload,version,updated_at:new Date().toISOString(),updated_by:id,device_id:syncDeviceId}).eq('object_id',id).eq('collection',me).eq('updated_by',id).select('version');
+    if(error||data?.length!==1)throw Error('report');
+  };
+  const verify=async k=>{
+    const {data,error}=await store.download(path(k));if(error)throw error;
+    const img=new Image(),src=URL.createObjectURL(data);
+    try{
+      img.src=src;await img.decode();
+      const c=document.createElement('canvas'),g=c.getContext('2d');g.drawImage(img,0,0);
+      const [r,_,b]=g.getImageData(4,4,1,1).data;
+      if(img.naturalWidth!==32||(k==='mac'?r<200||b>65:b<200||r>65))throw Error('image');
+    }finally{URL.revokeObjectURL(src)}
+  };
+  const self=await read(me);
+  if(!self||self.state==='verified'&&(me==='iphone'||self.cleaned))return;
+  async function finish(){
+    if(me==='mac'){
+      for(let n=0;n<120;n++){
+        if((await read(peer))?.state==='verified'){
+          const {error}=await store.remove([path(me),path(peer)]);
+          if(error)throw error;
+          await report('verified',5);break;
+        }
+        await new Promise(r=>setTimeout(r,3000));
+      }
+    }
+    suTestStatus('Проверка пройдена · 0,40 т · фото получено');
+    setTimeout(()=>{suEl('suProbeState').hidden=true},60000);
+  }
+  if(self.state==='verified')return finish();
+  suTestStatus('Проверка защищённого обмена…');
+  if(self.state==='start'){
+    const c=document.createElement('canvas');c.width=c.height=32;
+    const g=c.getContext('2d');g.fillStyle=me==='mac'?'#ed1010':'#1010ed';g.fillRect(0,0,32,32);
+    const jpeg=await new Promise(r=>c.toBlob(r,'image/jpeg'));
+    const {error}=await store.upload(path(me),jpeg,{upsert:true,contentType:'image/jpeg',cacheControl:'0'});
+    if(error)throw error;
+    await verify(me);await report('sent',2);
+  }
+  for(let n=0;n<240&&client===suAuthorized&&Date.parse(gate.until)>Date.now();n++){
+    const other=await read(peer);
+    if(!other)return;
+    if(['sent','received','verified'].includes(other.state)){
+      if(other.volume+(me==='mac'?0.18:0.22)!==0.4)throw Error('volume');
+      await verify(peer);
+      if((await read(me))?.state==='sent')await report('received',3);
+      if(other.state!=='sent'){
+        const info=await client.storage.getBucket('stroyuchet');
+        if(info.error)throw info.error;
+        if(info.data.public&&me==='mac'){
+          const lock=await client.storage.updateBucket('stroyuchet',{public:false});
+          if(lock.error){
+            suTestStatus('Ожидание закрытия хранилища в Supabase');
+            await new Promise(r=>setTimeout(r,6000));continue;
+          }
+        }
+        if(!info.data.public){
+          await verify(peer);await report('verified',4);
+          return finish()
+        }
+      }
+    }
+    suTestStatus('Ожидание второго устройства · оставьте приложение открытым');
+    await new Promise(r=>setTimeout(r,3500));
+  }
+}
+function syncIsOn(){return !!DB.settings.syncEnabled && suAllowed()}
 function storageBucketName(){ return DB.settings.syncBucket || 'stroyuchet'; }
 
-const SU_BUILD='v19-feed';
+const SU_BUILD='v19-secure';
 const syncLogMem=[];
 function syncLog(msg){
   try{syncLogMem.unshift(new Date().toLocaleTimeString('ru-RU')+' '+String(msg).slice(0,200));if(syncLogMem.length>20)syncLogMem.length=20}catch(e){}
@@ -2043,6 +2277,7 @@ function syncLog(msg){
 }
 
 function syncInitClient(){
+  if(!suConfigured())return false;
   if(!DB.settings.supabaseUrl || !DB.settings.supabaseKey){ sb=null; return false; }
   if(typeof supabase==='undefined'){ console.warn('[sync] Supabase SDK не загружен'); return false; }
   try{
@@ -2051,7 +2286,11 @@ function syncInitClient(){
     syncClientUrl=DB.settings.supabaseUrl;
     syncClientKey=DB.settings.supabaseKey;
     sb = supabase.createClient(DB.settings.supabaseUrl, DB.settings.supabaseKey, {
-      auth: { persistSession: true, autoRefreshToken: true }
+      auth: {persistSession:true,autoRefreshToken:true,detectSessionInUrl:false,storageKey:'su-owner-session-v1'}
+    });
+    const client=sb;
+    client.auth.onAuthStateChange((event,session)=>{
+      if(event==='SIGNED_OUT'&&client===suAuthorized)setTimeout(()=>{if(client===suAuthorized){suStop();suShowLogin('Войдите заново для продолжения обмена.')}},0);
     });
     return true;
   }catch(e){ console.error('[sync] init error', e); sb=null; return false; }
@@ -2174,7 +2413,7 @@ function refreshSyncedFeed(collection,object){
   }catch(err){console.error('[overview] feed refresh',err)}
 }
 async function syncWrite(collection,objKey,client){
-  const valid=()=>client===sb && syncClientUrl===DB.settings.supabaseUrl && syncClientKey===DB.settings.supabaseKey;
+  const valid=()=>suAllowed() && client===sb && syncClientUrl===DB.settings.supabaseUrl && syncClientKey===DB.settings.supabaseKey;
   const updatedBy = getCurrentUserFullName();
   try{
     for(let attempt=0; attempt<5; attempt++){
@@ -2300,11 +2539,12 @@ function syncArm(delay){
   },delay);
 }
 function schedulePush(collection,selected=currentObjectId){
-  if(!syncIsOn()) return;
+  if(!DB.settings.syncEnabled||!suConfigured())return;
   syncEnqueue(collection,selected);
   syncArm(1500);
 }
 async function syncFlush(manual){
+  if(!suAllowed())return;
   if(syncDrain) return syncDrain;
   syncLoadQueue();
   if(!syncPending.size) return;
@@ -2336,12 +2576,14 @@ async function syncFlush(manual){
   return syncDrain;
 }
 async function syncPushCollection(collection){
+  if(!suAllowed())return {ok:false};
   const jobs=syncEnqueue(collection);
   await syncFlush(true);
   const ok=jobs.length>0 && jobs.every(([key])=>!syncPending.has(key));
   return {ok,merged:jobs.some(([,job])=>job.result?.merged)};
 }
 async function syncPushAll(showResult=true){
+  if(!suAllowed()){if(showResult)suShowLogin();return}
   if(!DB.settings.supabaseUrl||!DB.settings.supabaseKey||(!showResult&&!syncIsOn())){
     if(showResult) showToast('Сначала укажите URL и ключ');
     return;
@@ -2464,7 +2706,7 @@ function collectionSize(coll){
 }
 
 async function syncPullCollection(collection,force=false,objKey=syncObjectKey(collection),client=sb){
-  if(!client || client!==sb) return {ok:false,error:'no client'};
+  if(!suAllowed() || !client || client!==sb) return {ok:false,error:'no client'};
   try{
     const before=JSON.stringify(syncSlice(collection,objKey));
     const { data, error } = await syncRequest(client
@@ -2478,7 +2720,7 @@ async function syncPullCollection(collection,force=false,objKey=syncObjectKey(co
       return {ok:true,skipped:true};
     }
 
-    if(client!==sb || before!==JSON.stringify(syncSlice(collection,objKey))) return {ok:true,skipped:true};
+    if(!suAllowed() || client!==sb || before!==JSON.stringify(syncSlice(collection,objKey))) return {ok:true,skipped:true};
     const result=syncReceive(collection,objKey,data.payload,force,data.version);
     if(result.changed){
       save(true);
@@ -2493,6 +2735,7 @@ async function syncPullCollection(collection,force=false,objKey=syncObjectKey(co
 }
 
 async function syncPullAll(showResult=true){
+  if(!suAllowed()){if(showResult)suShowLogin();return}
   if(!DB.settings.supabaseUrl || !DB.settings.supabaseKey){
     if(showResult) showToast('❌ Сначала укажите URL и ключ');
     return;
@@ -2531,7 +2774,7 @@ function restoreBeforePull(){
 }
 
 function syncSubscribeRealtime(){
-  if(!sb) return;
+  if(!suAllowed())return;
   if(realtimeChannel){ try{sb.removeChannel(realtimeChannel)}catch(e){} realtimeChannel=null; }
   try{
     const client=sb;
@@ -2617,6 +2860,7 @@ function syncStopAutoPull(){
 }
 
 async function syncEnable(){
+  if(!suAllowed()){suPendingEnable=true;suShowLogin();return false}
   try{SUStorage.removeItem('su_recovery_hold_sync_v1')}catch(e){}
   if(!DB.settings.supabaseUrl || !DB.settings.supabaseKey){
     alert('Сначала укажите URL и anon key Supabase.');
@@ -2651,13 +2895,13 @@ function syncDisable(){
   save(true);
   syncStopAutoPull();
   syncUnsubscribeRealtime();
-  sb = null;
   updateSyncUI();
   syncLog('синхронизация выключена');
   showToast('☁️ Синхронизация выключена');
 }
 
 function updateSyncUI(){
+  suStatus();
   const st = document.getElementById('syncStatusBox');
   const hb = document.getElementById('syncHeaderBtn');
   if(hb) hb.style.display = (DB.settings.syncEnabled && syncIsOn()) ? 'flex' : 'none';
@@ -2666,6 +2910,7 @@ function updateSyncUI(){
     st.innerHTML = '<div class="diag-row"><span class="lbl">Статус</span><span class="val">⚪ не настроена</span></div>';
     return;
   }
+  if(!suAllowed()){st.textContent='Синхронизация ожидает входа';return}
   if(!DB.settings.syncEnabled){
     st.innerHTML = '<div class="diag-row"><span class="lbl">Статус</span><span class="val">⚪ выключена</span></div>';
     return;
@@ -2687,7 +2932,9 @@ function updateSyncUI(){
 }
 
 function syncSaveConfig(){
-  DB.settings.supabaseUrl = val('syncUrl') || '';
+  if(val('syncUrl').replace(/\/+$/,'')!==suCloud || !val('syncKey') || (val('syncBucket')||'stroyuchet')!=='stroyuchet')return alert('Укажите проект и хранилище СтройУчёта');
+  if(sb&&val('syncKey')!==syncClientKey){suStop();sb=null}
+  DB.settings.supabaseUrl = suCloud;
   DB.settings.supabaseKey = val('syncKey') || '';
   DB.settings.syncBucket = val('syncBucket') || 'stroyuchet';
   save(true);
@@ -2762,6 +3009,8 @@ function syncApplyFromHash(){
 function syncApplyCode(code){
   let cfg; try{ cfg=JSON.parse(syncB64Dec(code)); }catch(e){ showToast('❌ Ссылка подключения повреждена'); return false; }
   if(!cfg || !cfg.u || !cfg.k){ showToast('❌ В ссылке нет настроек синхронизации'); return false; }
+  if(![suCloud,suCloud+'/'].includes(cfg.u)||cfg.b&&cfg.b!=='stroyuchet'){showToast('Проект не совпадает');return false}
+  if(sb&&cfg.k!==syncClientKey){suStop();sb=null}
   DB.settings.supabaseUrl=cfg.u; DB.settings.supabaseKey=cfg.k; DB.settings.syncBucket=cfg.b||'stroyuchet';
   DB.settings.syncEnabled=true;
   // Объект выбираем после загрузки списка объектов (иначе он сбрасывается как неизвестный)
@@ -2840,8 +3089,7 @@ async function syncScanQR(){
           syncScanStop();
           if(!syncApplyCode(m[1])) return;
           showToast('📷 QR-код считан, подключаюсь…');
-          await syncEnable();
-          await syncFinishPhoneConnect();
+          if(await syncEnable()!==false)await syncFinishPhoneConnect();
           syncHideConnectBanner();
           return;
         }
@@ -2870,8 +3118,7 @@ async function syncConnectFromText(){
   const m=/sync=([A-Za-z0-9_-]+)/.exec(v.trim()) || /^([A-Za-z0-9_-]{20,})$/.exec(v.trim());
   if(!m){ showToast('❌ Вставьте ссылку подключения с компьютера'); return; }
   if(!syncApplyCode(m[1])) return;
-  await syncEnable();
-  await syncFinishPhoneConnect();
+  if(await syncEnable()!==false)await syncFinishPhoneConnect();
 }
 
 let syncStartupPullDone=false;
@@ -2990,7 +3237,7 @@ function syncAutoStart(){
       // and never replaces a newer local record with an older server record.
       if(!syncStartupPullDone){
         syncStartupPullDone=true;
-        setTimeout(()=>{ Promise.resolve(syncPullAll(false)).then(()=>{ syncFlushDirty(); autoMigratePhotosOnce(); }).catch(()=>{}); }, 1200);
+        setTimeout(()=>{ Promise.resolve(syncPullAll(false)).then(()=>{ syncFlushDirty(); if(!suEl("suProbeState")||suEl("suProbeState").hidden)autoMigratePhotosOnce(); }).catch(()=>{}); }, 1200);
       }
     }
   } else {
@@ -3016,7 +3263,7 @@ async function dataUrlToBlob(dataUrl){
 }
 
 async function uploadFileToStorage(fileOrBlob, originalName, folder='uploads'){
-  if(!sb) throw new Error('Supabase не подключён. Включите синхронизацию.');
+  if(!suAllowed()) throw new Error('Supabase не подключён. Включите синхронизацию.');
   const safeName = sanitizeFilename(originalName);
   const uniqueName = `${Date.now()}_${Math.random().toString(36).slice(2,8)}_${safeName}`;
   const path = `${folder}/${uniqueName}`;
@@ -3040,6 +3287,7 @@ async function uploadBase64ToStorage(dataUrl, folder='uploads'){
 }
 
 async function deleteFileFromStorage(path){
+  if(!suAllowed())return;
   if(!sb || !path) return;
   try{ await sb.storage.from(storageBucketName()).remove([path]); }catch(e){ console.warn('delete file', e); }
 }
@@ -3080,7 +3328,8 @@ async function uploadFilesArray(files, folder, opts={}){
       /*photofix3-v18*/
       let okUrl=url;
       if(isImg){
-        const loads=await new Promise(r=>{const im=new Image();const t=setTimeout(()=>r(false),8000);im.onload=()=>{clearTimeout(t);r(true)};im.onerror=()=>{clearTimeout(t);r(false)};im.src=url});
+        const localSrc=await suMediaURL(url);
+        const loads=await new Promise(r=>{const im=new Image();const t=setTimeout(()=>r(false),8000);im.onload=()=>{clearTimeout(t);r(true)};im.onerror=()=>{clearTimeout(t);r(false)};im.src=localSrc});
         if(!loads){
           okUrl=await compressImage(f, Math.min(maxSize,1024), 0.6); localCount++;
           showToast('⚠️ Фото ушло в облако, но по ссылке не открывается (хранилище не публичное?). Сохранено на устройстве');
@@ -3168,7 +3417,7 @@ async function migratePhotosToStorage(){
    СОХРАНЕНИЕ
    ============================================================ */
 function save(skipPush){
-  if(!skipPush && syncIsOn()) syncStampEdits();
+  if(!skipPush && DB.settings.syncEnabled && suConfigured()) syncStampEdits();
   try{recalcShiftTotals()}catch(e){console.warn('recalcShiftTotals',e)}
   let quotaHit=false;
   Object.keys(LS).forEach(k=>{
@@ -3546,11 +3795,12 @@ async function prepareWorkPhoto(d,file){
     const name=(file.name||'photo').replace(/\.[^.]+$/,'')+'.jpg';
     const {url}=await workPhotoTimeout(uploadFileToStorage(blob,name,'events/photos'),25000);
     if(!workDraftActive(d)||sb!==online||!url)return jpeg;
+    const localSrc=await workPhotoTimeout(suMediaURL(url),12000);
     const loaded=await workPhotoTimeout(new Promise(resolve=>{
       const img=new Image();
       img.onload=()=>resolve(img.naturalWidth>0);
       img.onerror=()=>resolve(false);
-      img.src=url;
+      img.src=localSrc;
     }),8000);
     return loaded?url:jpeg;
   }catch{return jpeg}
@@ -6208,7 +6458,8 @@ document.addEventListener('DOMContentLoaded',()=>{
   refreshStaffDatalists();
   purgeOldTrash();
   aiInitUI();
-  if(syncApplyFromHash()){ syncEnable().then(syncFinishPhoneConnect); } else { syncAutoStart(); setTimeout(syncShowConnectBanner,800); }
+  if(syncApplyFromHash())suPendingEnable=true;
+  suMount();setTimeout(syncShowConnectBanner,800);
   setTimeout(()=>{loadWeather()},500);
   setTimeout(()=>{doAutoBackup()},3000);
   setInterval(()=>{doAutoBackup()},3600000);
