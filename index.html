@@ -2030,7 +2030,7 @@ let realtimeChannel=null;
 function syncIsOn(){ return !!(DB.settings.syncEnabled && DB.settings.supabaseUrl && DB.settings.supabaseKey); }
 function storageBucketName(){ return DB.settings.syncBucket || 'stroyuchet'; }
 
-const SU_BUILD='v19-photos';
+const SU_BUILD='v19-plan';
 const syncLogMem=[];
 function syncLog(msg){
   try{syncLogMem.unshift(new Date().toLocaleTimeString('ru-RU')+' '+String(msg).slice(0,200));if(syncLogMem.length>20)syncLogMem.length=20}catch(e){}
@@ -4726,9 +4726,69 @@ function collectExtraTypes(){
   return [...new Set([...document.querySelectorAll('#evExtraTypesList .et-type')].map(x=>x.value).filter(v=>v&&v!==main))];
 }
 /*multitask-v18*/
-function taskOptionsHtml(){
-  const opts=objFilter(active(DB.plan)).filter(p=>p.status!=='done');
-  return '<option value="">— выберите задачу —</option>'+opts.map(p=>`<option value="${p.id}">${esc(p.name)}${p.planVolume?' ('+p.planVolume+' '+esc(p.planUnit||'')+')':''}</option>`).join('');
+function workUnit(u){
+  const v=normUnit(u).replace(/\s+/g,'');
+  return ({'м2':'м²','м^2':'м²','м3':'м³','м^3':'м³','шт.':'шт','компл.':'компл'})[v]||v;
+}
+function workAmount(n){
+  const x=Number(String(n??'').trim().replace(',','.'));
+  return Number.isFinite(x)?x:0;
+}
+function workTask(id){
+  return objFilter(active(DB.plan)).find(p=>String(p.id)===String(id));
+}
+function taskOptionsHtml(selected,placeholder='— выберите задачу —'){
+  const opts=objFilter(active(DB.plan));
+  let html='<option value="">'+placeholder+'</option>';
+  if(selected && !workTask(selected)){
+    const old=objFilter(DB.plan).find(p=>String(p.id)===String(selected));
+    html+='<option value="'+esc(selected)+'">'+esc(old?.name||'Прежняя задача')+' · вне плана, связь сохранена</option>';
+  }
+  return html+opts.map(p=>'<option value="'+esc(p.id)+'">'+esc(p.name)+' ('+esc(p.planVolume||0)+' '+esc(p.planUnit||'')+')'+(p.status==='done'?' · завершена':'')+'</option>').join('');
+}
+function bindWorkTask(select,unit,planned,actual,selected,originalUnit){
+  select.value=String(selected??'');
+  const note=document.createElement('small');
+  note.style.cssText='display:block;color:var(--muted);margin-top:4px';
+  note.setAttribute('role','status');
+  if(select.nextElementSibling?.hasAttribute('data-volume-note'))select.nextElementSibling.remove();
+  note.setAttribute('data-volume-note','');
+  select.after(note);
+  function show(){
+    const task=workTask(select.value);
+    note.textContent=!select.value?'Без привязки объём не попадёт в план.':
+      !task?'Задача вне плана. Объём не учитывается.':
+      workUnit(task.planUnit)!==workUnit(unit.value)?'В плане указано '+task.planUnit+'. Проверьте единицу и объём.':'';
+  }
+  select.onchange=()=>{
+    const task=workTask(select.value);
+    if(task && !workAmount(planned.value) && !workAmount(actual.value))unit.value=workUnit(task.planUnit);
+    show();
+  };
+  unit.onchange=show;
+  if(originalUnit){
+    const u=workUnit(originalUnit);
+    if(!Array.from(unit.options).some(o=>o.value===u))unit.add(new Option(originalUnit,originalUnit));
+    unit.value=Array.from(unit.options).some(o=>o.value===u)?u:originalUnit;
+  }
+  show();
+}
+function checkWorkVolumes(){
+  const fields=[[document.getElementById('evTask'),document.getElementById('evUnit'),document.getElementById('evVolumePlan'),document.getElementById('evVolumeFact')]];
+  for(const row of document.querySelectorAll('#evExtraTasksList .extra-task-row'))
+    fields.push(['.et-task','.et-unit','.et-plan','.et-fact'].map(s=>row.querySelector(s)));
+  for(const [i,[select,unit,plan,fact]] of fields.entries()){
+    const task=workTask(select.value);
+    const bad=[plan,fact].find(x=>x.validity.badInput||Number(x.value)<0);
+    if(bad){alert('Проверьте объём задачи №'+(i+1));bad.focus();return false}
+    if(!workAmount(plan.value)&&!workAmount(fact.value))continue;
+    if(i && !select.value){alert('Выберите задачу №'+(i+1)+' или уберите её объёмы.');select.focus();return false}
+    if(task && workUnit(task.planUnit)!==workUnit(unit.value)){
+      alert('Задача «'+task.name+'» измеряется в '+task.planUnit+'. Проверьте объём и единицу измерения.');
+      unit.focus();return false;
+    }
+  }
+  return true;
 }
 function addExtraTaskRow(x){
   const l=document.getElementById('evExtraTasksList');if(!l)return;
@@ -4736,19 +4796,20 @@ function addExtraTaskRow(x){
   const units=['м²','м³','м','шт','т','кг','компл'];
   d.innerHTML=`<div class="dyn-num"></div>
     <button type="button" class="btn btn-ghost btn-sm" style="position:absolute;top:2px;right:6px" onclick="this.closest('.extra-task-row').remove();renumberExtraTasks()">✕</button>
-    <div class="full"><select class="et-task">${taskOptionsHtml()}</select></div>
+    <div class="full"><select class="et-task">${taskOptionsHtml(x?.taskId)}</select></div>
     <input type="number" class="et-plan" step="0.01" min="0" placeholder="Объём (план)">
     <input type="number" class="et-fact" step="0.01" min="0" placeholder="Объём (факт)">
     <select class="et-unit full">${units.map(u=>`<option>${u}</option>`).join('')}</select>`;
   l.appendChild(d);
   if(x){
     if(x.taskId)d.querySelector('.et-task').value=String(x.taskId);
-    d.querySelector('.et-plan').value=x.volumePlan||'';
-    d.querySelector('.et-fact').value=x.volumeFact||'';
+    d.querySelector('.et-plan').value=workAmount(x.volumePlan)||'';
+    d.querySelector('.et-fact').value=workAmount(x.volumeFact)||'';
     d.querySelector('.et-unit').value=x.unit||'м²';
   } else {
     const u=document.getElementById('evUnit');if(u)d.querySelector('.et-unit').value=u.value;
   }
+  bindWorkTask(d.querySelector('.et-task'),d.querySelector('.et-unit'),d.querySelector('.et-plan'),d.querySelector('.et-fact'),x?.taskId,x?.unit);
   renumberExtraTasks();
 }
 function renumberExtraTasks(){document.querySelectorAll('#evExtraTasksList .extra-task-row').forEach((r,i)=>{const n=r.querySelector('.dyn-num');if(n)n.textContent='Задача №'+(i+2)})}
@@ -4760,11 +4821,10 @@ function collectExtraTasks(){
     unit:r.querySelector('.et-unit').value
   })).filter(x=>x.taskId);
 }
-function refreshEvTaskSelect(selVal){
-  const sel=document.getElementById('evTask');if(!sel)return;
-  const opts=objFilter(active(DB.plan)).filter(p=>p.status!=='done');
-  sel.innerHTML='<option value="">— не привязана —</option>'+opts.map(p=>`<option value="${p.id}">${esc(p.name)}${p.planVolume?' ('+p.planVolume+' '+esc(p.planUnit||'')+')':''}</option>`).join('');
-  if(selVal)sel.value=String(selVal);
+function refreshEvTaskSelect(selVal,originalUnit){
+  const sel=document.getElementById('evTask');
+  sel.innerHTML=taskOptionsHtml(selVal,'— не привязана —');
+  bindWorkTask(sel,document.getElementById('evUnit'),document.getElementById('evVolumePlan'),document.getElementById('evVolumeFact'),selVal,originalUnit);
 }
 function openEventModal(editId=null){
   const ev=editId?DB.events.find(x=>x.id===editId):null;
@@ -4776,8 +4836,8 @@ function openEventModal(editId=null){
   document.getElementById('evType').value=ev?ev.type||'Земляные работы':'Земляные работы';
   {const l=document.getElementById('evExtraTypesList');if(l){l.innerHTML='';if(ev&&Array.isArray(ev.extraTypes))ev.extraTypes.forEach(t=>addExtraTypeRow(t));renumberExtraTypes()}}
   document.getElementById('evObject').value=ev?ev.object||'':'';
-  document.getElementById('evVolumePlan').value=ev?ev.volumePlan||'':'';
-  document.getElementById('evVolumeFact').value=ev?ev.volumeFact||'':'';
+  document.getElementById('evVolumePlan').value=ev?workAmount(ev.volumePlan)||'':'';
+  document.getElementById('evVolumeFact').value=ev?workAmount(ev.volumeFact)||'':'';
   document.getElementById('evUnit').value=ev?ev.unit||'м²':'м²';
   document.getElementById('evDesc').value=ev?ev.desc||'':'';
   document.getElementById('evGeo').value=ev?ev.geo||'':'';
@@ -4787,7 +4847,7 @@ function openEventModal(editId=null){
   document.getElementById('evChief').value=ev?(ev.chief||''):(profile.position&&profile.position.includes('Начальник')?profile.name:'');
   pendingItr=ev&&Array.isArray(ev.itr)?normalizeItr(ev.itr):autoItrList();
   renderItrChips();
-  refreshEvTaskSelect(ev?ev.taskId:null);
+  refreshEvTaskSelect(ev?.taskId,ev?.unit);
   {const l=document.getElementById('evExtraTasksList');if(l){l.innerHTML='';if(ev&&Array.isArray(ev.extraTasks))ev.extraTasks.forEach(x=>addExtraTaskRow(x));renumberExtraTasks()}}
 
   const wl=document.getElementById('evWorkersList');wl.innerHTML='';
@@ -4837,6 +4897,7 @@ async function saveEvent(){
       document.getElementById('evPhotoErrors').scrollIntoView({block:'center'});
       return showToast('Повторите загрузку или пропустите фото с ошибкой');
     }
+    if(!checkWorkVolumes())return;
     if(d.eventId!=null){
       const current=DB.events.find(x=>x.id===d.eventId);
       if(!current||current.deleted)return alert('Работа удалена. Сохранение отменено.');
@@ -5046,48 +5107,56 @@ function addPlan(){
 function delPlan(id){softDelete('plan',id,'Задача удалена');save();renderAll()}
 function updatePlan(id,f,v){const p=DB.plan.find(x=>x.id===id);if(!p)return;p[f]=f==='progress'?Math.min(100,Math.max(0,parseInt(v)||0)):v;if(f==='progress'){if(p.progress>=100)p.status='done';else if(p.progress>0)p.status='progress';else p.status='plan'}if(f==='status'&&v==='done')p.progress=100;save();renderPlan();renderPlanFact()}
 function getTaskVolumeStats(tid,u){
-  const nu=normUnit(u);
+  const task=workTask(tid),nu=workUnit(u??task?.planUnit);
   const rows=[];
-  objFilter(active(DB.events)).forEach(e=>{
-    if(e.taskId&&String(e.taskId)===String(tid)&&normUnit(e.unit)===nu)rows.push(e);
-    (e.extraTasks||[]).forEach(x=>{if(x&&x.taskId&&String(x.taskId)===String(tid)&&normUnit(x.unit)===nu)rows.push({status:e.status,volumePlan:x.volumePlan,volumeFact:x.volumeFact,unit:x.unit,taskId:x.taskId,date:e.date})});
-  });
-  const fact=rows.reduce((s,e)=>s+(Number(e.volumeFact)||0),0);
-  const completed=rows.filter(e=>String(e.status||'').toLowerCase()==='done').reduce((s,e)=>{
-    const factVal=Number(e.volumeFact)||0;
-    const planVal=Number(e.volumePlan)||0;
-    return s+(factVal>0?factVal:planVal);
-  },0);
-  const plannedFromWorks=rows.reduce((s,e)=>s+(Number(e.volumePlan)||0),0);
-  return{fact,completed,plannedFromWorks,rows};
+  let fact=0,completed=0,plannedFromWorks=0,mismatches=0;
+  for(const e of objFilter(active(DB.events))){
+    if(task && String(e.objectId??'')!==String(task.objectId??''))continue;
+    for(const x of [e,...(Array.isArray(e.extraTasks)?e.extraTasks:[])]){
+      if(!x?.taskId||String(x.taskId)!==String(tid))continue;
+      const f=workAmount(x.volumeFact),p=workAmount(x.volumePlan);
+      if(workUnit(x.unit)!==nu){if(f||p)mismatches++;continue}
+      rows.push(x===e?e:{...x,status:e.status,date:e.date});
+      fact+=f;plannedFromWorks+=p;
+      if(['done','aosr-signed'].includes(e.status))completed+=f;
+    }
+  }
+  return {fact,completed,plannedFromWorks,rows,mismatches};
+}
+function workPlanDetails(stats,unit){
+  const n=stats.plannedFromWorks;
+  return (n?'<div style="font-size:12px">По работам (план) '+Number(n.toFixed(6))+' '+esc(unit)+'</div>':'')+
+    (stats.mismatches?'<div class="badge badge-warn">Другая единица, не учтено строк — '+stats.mismatches+'</div>':'');
 }
 function getFactForTask(tid,u){return getTaskVolumeStats(tid,u).fact}
+function formatWorkVolume(n){return Number(n.toFixed(6)).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:6})}
 function renderPlan(){
   const el=document.getElementById('planList');if(!el)return;
   const planList=objFilter(active(DB.plan));
   if(!planList.length){el.innerHTML='<div class="empty">План пуст.</div>';return}
   const st={plan:'План',progress:'В работе',done:'Выполнено'};
-  el.innerHTML=`<table><thead><tr><th>Задача</th><th>Сроки</th><th>План</th><th>Факт</th><th>Выполнено</th><th>Готовн.</th><th>Статус</th><th></th></tr></thead><tbody>${planList.map(p=>{
+  el.innerHTML=`<table><thead><tr><th>Задача</th><th>Сроки</th><th>План</th><th>Факт</th><th>Выполнено</th><th>По факту</th><th>Статус</th><th></th></tr></thead><tbody>${planList.map(p=>{
     const stats=getTaskVolumeStats(p.id,p.planUnit);
     const fact=stats.fact;
     const pct=p.planVolume>0?Math.round(fact/p.planVolume*100):0;
+    const progress=p.planVolume>0?pct:(p.progress||0);
     return`<tr>
     <td data-label="Задача"><div class="cell left"><b>${esc(p.name)}</b></div></td>
     <td data-label="Сроки"><div class="cell">${fmtD(p.start)}<br>${fmtD(p.end)}</div></td>
-    <td data-label="План"><div class="cell">${p.planVolume?p.planVolume+' '+esc(p.planUnit):'—'}</div></td>
-    <td data-label="Факт"><div class="cell"><span class="badge ${pct>=100?'badge-over':(fact>0?'badge-ok':'badge-warn')}">${fact.toFixed(2)} ${esc(p.planUnit||'')}</span></div></td>
-    <td data-label="Выполнено"><div class="cell"><span class="badge ${stats.completed>0?'badge-ok':'badge-warn'}">${stats.completed.toFixed(2)} ${esc(p.planUnit||'')}</span><div style="font-size:11px;color:var(--muted);margin-top:3px">по завершённым работам</div></div></td>
-    <td data-label="Готовн."><div class="cell"><b>${p.progress}%</b><div class="progress-bar"><div class="progress-fill" style="width:${Math.min(100,Math.max(0,p.progress||0))}%"></div></div></div></td>
+    <td data-label="План"><div class="cell">${p.planVolume?p.planVolume+' '+esc(p.planUnit):'—'}${workPlanDetails(stats,p.planUnit)}</div></td>
+    <td data-label="Факт"><div class="cell"><span class="badge ${pct>=100?'badge-over':(fact>0?'badge-ok':'badge-warn')}">${formatWorkVolume(fact)} ${esc(p.planUnit||'')}</span></div></td>
+    <td data-label="Выполнено"><div class="cell"><span class="badge ${stats.completed>0?'badge-ok':'badge-warn'}">${formatWorkVolume(stats.completed)} ${esc(p.planUnit||'')}</span><div style="font-size:11px;color:var(--muted);margin-top:3px">факт завершённых работ</div></div></td>
+    <td data-label="По факту"><div class="cell"><b>${progress}%</b>${p.planVolume>0?"":" (вручную)"}<div class="progress-bar"><div class="progress-fill" style="width:${Math.min(100,Math.max(0,progress))}%"></div></div></div></td>
     <td data-label="Статус"><div class="cell"><select onchange="updatePlan(${p.id},'status',this.value)" style="font-size:13px;padding:6px 28px 6px 8px">${Object.entries(st).map(([k,v])=>`<option value="${k}" ${p.status===k?'selected':''}>${v}</option>`).join('')}</select></div></td>
     <td data-label=""><div class="row-actions"><button class="btn btn-edit btn-sm btn-icon" onclick="openPlanModal(${p.id})">✎</button><button class="btn btn-danger btn-sm btn-icon" onclick="delPlan(${p.id})">✕</button></div></td></tr>`}).join('')}</tbody></table>`;
 }
 function renderPlanFact(){
   const el=document.getElementById('planFactList');if(!el)return;
-  const planActive=objFilter(active(DB.plan)).filter(p=>p.planVolume>0);
+  const planActive=objFilter(active(DB.plan)).filter(p=>p.planVolume>0||getTaskVolumeStats(p.id,p.planUnit).rows.length);
   if(!planActive.length){el.innerHTML='<div class="empty">Нет задач с плановым объёмом.</div>';return}
   let h=`<table><thead><tr><th>Задача</th><th>Ед.</th><th>План</th><th>Факт</th><th>Выполнено</th><th>Прогресс по факту</th><th>Откл.</th></tr></thead><tbody>`;
   planActive.forEach(p=>{const stats=getTaskVolumeStats(p.id,p.planUnit);const f=stats.fact;const done=stats.completed;const pct=p.planVolume>0?Math.round(f/p.planVolume*100):0;const d=f-p.planVolume;const cls=pct>=100?'over':pct>=60?'':'warn';const b=pct>=100?'badge-over':pct>=60?'badge-ok':(pct>0?'badge-warn':'badge-warn');
-    h+=`<tr><td data-label="Задача"><div class="cell left"><b>${esc(p.name)}</b></div></td><td data-label="Ед."><div class="cell">${esc(p.planUnit)}</div></td><td data-label="План"><div class="cell">${p.planVolume}</div></td><td data-label="Факт"><div class="cell"><b>${f.toFixed(2)}</b></div></td><td data-label="Выполнено"><div class="cell"><b>${done.toFixed(2)}</b><div style="font-size:11px;color:var(--muted);margin-top:2px">по статусу «Выполнено»</div></div></td><td data-label="Прогресс по факту"><div class="cell"><b>${pct}%</b><div class="progress-bar"><div class="progress-fill ${cls}" style="width:${Math.min(100,pct)}%"></div></div></div></td><td data-label="Откл."><div class="cell"><span class="badge ${b}">${(d>=0?'+':'')+d.toFixed(2)}</span></div></td></tr>`});
+    h+=`<tr><td data-label="Задача"><div class="cell left"><b>${esc(p.name)}</b></div></td><td data-label="Ед."><div class="cell">${esc(p.planUnit)}</div></td><td data-label="План"><div class="cell">${p.planVolume}${workPlanDetails(stats,p.planUnit)}</div></td><td data-label="Факт"><div class="cell"><b>${formatWorkVolume(f)}</b></div></td><td data-label="Выполнено"><div class="cell"><b>${formatWorkVolume(done)}</b><div style="font-size:11px;color:var(--muted);margin-top:2px">выполнено или подписано</div></div></td><td data-label="Прогресс по факту"><div class="cell"><b>${p.planVolume>0?pct+'%':'—'}</b><div class="progress-bar"><div class="progress-fill ${cls}" style="width:${Math.min(100,pct)}%"></div></div></div></td><td data-label="Откл."><div class="cell"><span class="badge ${b}">${p.planVolume>0?(d>=0?'+':'')+d.toFixed(2):'—'}</span></div></td></tr>`});
   h+='</tbody></table>';el.innerHTML=h;
 }
 
