@@ -2030,7 +2030,7 @@ let realtimeChannel=null;
 function syncIsOn(){ return !!(DB.settings.syncEnabled && DB.settings.supabaseUrl && DB.settings.supabaseKey); }
 function storageBucketName(){ return DB.settings.syncBucket || 'stroyuchet'; }
 
-const SU_BUILD='v19-plan';
+const SU_BUILD='v19-feed';
 const syncLogMem=[];
 function syncLog(msg){
   try{syncLogMem.unshift(new Date().toLocaleTimeString('ru-RU')+' '+String(msg).slice(0,200));if(syncLogMem.length>20)syncLogMem.length=20}catch(e){}
@@ -2165,6 +2165,14 @@ async function syncRequest(query,single=false){
     return await (single?request.maybeSingle():request);
   }finally{clearTimeout(timeout)}
 }
+// Own Realtime echoes are ignored. Redraw only the current feed from the
+// accepted local state. A display error must never requeue a confirmed write.
+function refreshSyncedFeed(collection,object){
+  if(collection!=='events'||(currentObjectId && String(currentObjectId)!==String(object)))return;
+  try{
+    if(document.getElementById('overviewRecent'))renderRecentEvents();
+  }catch(err){console.error('[overview] feed refresh',err)}
+}
 async function syncWrite(collection,objKey,client){
   const valid=()=>client===sb && syncClientUrl===DB.settings.supabaseUrl && syncClientKey===DB.settings.supabaseKey;
   const updatedBy = getCurrentUserFullName();
@@ -2215,10 +2223,12 @@ async function syncWrite(collection,objKey,client){
         if(confirmed<(syncVersions.get(versionKey)||0)) continue;
         if(confirmed) syncVersions.set(versionKey,confirmed);
         syncBaseSet(collection,mergedPayload);
-        if(!syncEqual(syncOriginal(collection,objKey),mergedPayload)){
+        const applied=!syncEqual(syncOriginal(collection,objKey),mergedPayload);
+        if(applied){
           syncApply(collection,objKey,mergedPayload);
           save(true);
         }
+        if(applied||!unchanged) refreshSyncedFeed(collection,objKey);
         return {ok:true,merged:JSON.stringify(localPayload)!==JSON.stringify(mergedPayload),attempts:attempt+1};
       }
       syncLog(`↻ ${collection}: конфликт версий, повтор ${attempt+1}`);
@@ -2470,7 +2480,10 @@ async function syncPullCollection(collection,force=false,objKey=syncObjectKey(co
 
     if(client!==sb || before!==JSON.stringify(syncSlice(collection,objKey))) return {ok:true,skipped:true};
     const result=syncReceive(collection,objKey,data.payload,force,data.version);
-    if(result.changed) save(true);
+    if(result.changed){
+      save(true);
+      refreshSyncedFeed(collection,objKey);
+    }
     return {ok:true,...result,updatedBy:data.updated_by,version:data.version};
   }catch(e){
     console.error('[sync] pull error', collection, e);
@@ -5011,25 +5024,19 @@ async function delEvent(id){
 }
 function duplicateEvent(id){const ev=DB.events.find(x=>x.id===id);if(!ev)return;const copy=JSON.parse(JSON.stringify(ev));copy.id=uid();copy.date=today();copy.createdAt=Date.now();DB.events.unshift(copy);save();renderAll();showToast('📋 Дубликат создан')}
 
-function renderOverview(){
+function recentObjectEvents(){
   // Последние события всегда строятся по дате работы, а при одинаковой дате —
   // по времени изменения/создания. Поэтому новая работа сразу попадает вверх списка.
-  const ev=objFilter(active(DB.events)).slice().sort((a,b)=>{
+  return objFilter(active(DB.events)).slice().sort((a,b)=>{
     const d=String(b.date||'').localeCompare(String(a.date||''));
     if(d)return d;
     const ub=Number(b.updatedAt||b.modifiedAt||b.createdAt||b.id||0);
     const ua=Number(a.updatedAt||a.modifiedAt||a.createdAt||a.id||0);
     return ub-ua;
   });
+}
+function renderRecentEvents(ev=recentObjectEvents()){
   const qsWorks=document.getElementById('qsWorks');if(qsWorks)qsWorks.textContent=ev.length;
-  const todayWorkers=new Set();
-  objFilter(active(DB.timesheet)).filter(t=>t.date===today()).forEach(t=>todayWorkers.add(t.name));
-  const qsWorkers=document.getElementById('qsWorkers');if(qsWorkers)qsWorkers.textContent=todayWorkers.size;
-  const todayEquip=new Set();
-  ev.filter(e=>e.date===today()).forEach(e=>(e.equipment||[]).forEach(x=>todayEquip.add(x.plate||x.type)));
-  const qsEquip=document.getElementById('qsEquip');if(qsEquip)qsEquip.textContent=todayEquip.size;
-  const qsIssues=document.getElementById('qsIssues');if(qsIssues)qsIssues.textContent=objFilter(active(DB.issues)).filter(i=>!i.done).length;
-  renderMoneyBox();
   const wEl=document.getElementById('overviewRecent');if(!wEl)return;
   if(!ev.length)wEl.innerHTML='<div class="empty">Событий нет.</div>';
   else wEl.innerHTML=ev.slice(0,8).map(e=>`<div class="event-card" onclick="openEventModal(${e.id})">
@@ -5048,6 +5055,18 @@ function renderOverview(){
       ${e.photos&&e.photos.length?`<div class="ev-photos">${e.photos.slice(0,4).map(p=>`<img src="${p}" onclick="event.stopPropagation();viewPhoto('${p}')">`).join('')}</div>`:''}
     </div>
   </div>`).join('');
+}
+function renderOverview(){
+  const ev=recentObjectEvents();
+  renderRecentEvents(ev);
+  const todayWorkers=new Set();
+  objFilter(active(DB.timesheet)).filter(t=>t.date===today()).forEach(t=>todayWorkers.add(t.name));
+  const qsWorkers=document.getElementById('qsWorkers');if(qsWorkers)qsWorkers.textContent=todayWorkers.size;
+  const todayEquip=new Set();
+  ev.filter(e=>e.date===today()).forEach(e=>(e.equipment||[]).forEach(x=>todayEquip.add(x.plate||x.type)));
+  const qsEquip=document.getElementById('qsEquip');if(qsEquip)qsEquip.textContent=todayEquip.size;
+  const qsIssues=document.getElementById('qsIssues');if(qsIssues)qsIssues.textContent=objFilter(active(DB.issues)).filter(i=>!i.done).length;
+  renderMoneyBox();
   const pf=document.getElementById('overviewPlanFact');
   if(pf){
     const ac=objFilter(active(DB.plan)).filter(p=>p.status!=='done'&&p.planVolume>0).slice(0,5);
