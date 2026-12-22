@@ -2022,14 +2022,14 @@ const PULL_GUARD_RATIO = 0.8; // если pull теряет >80% локальн�
 let sb=null;
 let syncDeviceId=SUStorage.getItem('su_device_id')||'';
 if(!syncDeviceId){syncDeviceId='dev_'+Math.random().toString(36).slice(2,10)+'_'+Date.now().toString(36);SUStorage.setItem('su_device_id',syncDeviceId)}
-let syncPushing=false;
+let syncClientUrl='', syncClientKey='';
 let syncPullTimer=null;
 let realtimeChannel=null;
 
 function syncIsOn(){ return !!(DB.settings.syncEnabled && DB.settings.supabaseUrl && DB.settings.supabaseKey); }
 function storageBucketName(){ return DB.settings.syncBucket || 'stroyuchet'; }
 
-const SU_BUILD='v18-9';
+const SU_BUILD='v19-sync';
 const syncLogMem=[];
 function syncLog(msg){
   try{syncLogMem.unshift(new Date().toLocaleTimeString('ru-RU')+' '+String(msg).slice(0,200));if(syncLogMem.length>20)syncLogMem.length=20}catch(e){}
@@ -2045,6 +2045,10 @@ function syncInitClient(){
   if(!DB.settings.supabaseUrl || !DB.settings.supabaseKey){ sb=null; return false; }
   if(typeof supabase==='undefined'){ console.warn('[sync] Supabase SDK не загружен'); return false; }
   try{
+    if(sb && syncClientUrl===DB.settings.supabaseUrl && syncClientKey===DB.settings.supabaseKey) return true;
+    if(sb) syncUnsubscribeRealtime();
+    syncClientUrl=DB.settings.supabaseUrl;
+    syncClientKey=DB.settings.supabaseKey;
     sb = supabase.createClient(DB.settings.supabaseUrl, DB.settings.supabaseKey, {
       auth: { persistSession: true, autoRefreshToken: true }
     });
@@ -2057,49 +2061,163 @@ function syncObjectKey(collection){
   return currentObjectId ? String(currentObjectId) : 'global';
 }
 
-async function syncPushCollection(collection){
-  if(!sb) return {ok:false,error:'no client'};
-  const objKey = syncObjectKey(collection);
-  const scoped = !GLOBAL_COLLECTIONS.includes(collection) && !!currentObjectId && Array.isArray(DB[collection]);
-  const curObj = String(currentObjectId||'');
-  // Записи без objectId (старые, до разметки по объектам) отправляем вместе с текущим
-  // объектом: иначе они навсегда остаются только на устройстве и вызывают вечный
-  // «не отправлено» -> повторную отправку при каждом pull.
-  const belongs = x => { const o=String((x&&x.objectId)||''); return !o || o===curObj; };
+// Only real local edits advance the clock. A pull, a migration or a retry must
+// never make a stale copy look newer than the acknowledged server record.
+function syncStampEdits(){
+  const now=Date.now();
+  for(const c of SYNC_COLLECTIONS){
+    if(!Array.isArray(DB[c]) || !LS[c]) continue;
+    const previous=D(LS[c],null);
+    if(!Array.isArray(previous)) continue;
+    const byId=new Map(previous.map(x=>[syncRecordKey(x),x]));
+    for(const row of DB[c]){
+      const old=byId.get(syncRecordKey(row));
+      if(!old || syncRecordTs(row)>syncRecordTs(old)) continue;
+      if(JSON.stringify(row)!==JSON.stringify(old)) row.updatedAt=Math.max(now,syncRecordTs(old)+1);
+    }
+  }
+}
+function syncBelongs(row,object){
+  return String(row.objectId||'global')===object;
+}
+// Adopt an unscoped row only if a matching ID belongs to this object on
+// the server, or there is exactly one known project.
+function syncSlice(collection,object,remote=[]){
+  const value=DB[collection];
+  if(GLOBAL_COLLECTIONS.includes(collection)) return value;
+  const single=DB.objects.length===1 && String(DB.objects[0].id)===object;
+  const ids=new Set(remote.map(syncRecordKey));
+  const slice=[];
+  for(const row of value){
+    if(syncBelongs(row,object)) slice.push(row);
+    else if(!row.objectId && object!=='global' && (single||ids.has(syncRecordKey(row))))
+      slice.push({...row,objectId:object});
+  }
+  return slice;
+}
+function syncRemote(collection,object,value){
+  if(value==null || typeof value!=='object' || Array.isArray(value)!==Array.isArray(DB[collection]))
+    throw new Error('Неверный формат '+collection);
+  if(GLOBAL_COLLECTIONS.includes(collection)) return value;
+  if(object==='global') return value.filter(x=>syncBelongs(x,object));
+  return value.map(x=>{
+    if(x.objectId && !syncBelongs(x,object)) throw new Error('Запись другого объекта в '+collection);
+    return x.objectId?x:{...x,objectId:object};
+  });
+}
+function syncApply(collection,object,merged){
+  if(GLOBAL_COLLECTIONS.includes(collection)){DB[collection]=merged;return}
+  const ids=new Set(merged.map(syncRecordKey));
+  DB[collection]=DB[collection].filter(x=>!syncBelongs(x,object) &&
+    (x.objectId || !ids.has(syncRecordKey(x)))).concat(merged);
+}
+// JSONB may reorder keys. Different array display order is not an edit.
+function syncEqual(a,b){
+  const stable=v=>JSON.stringify(v,(_,x)=>x && typeof x==='object' && !Array.isArray(x)
+    ?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x);
+  if(!Array.isArray(a)) return stable(a)===stable(b);
+  if(a.length!==b.length || new Set(a.map(syncRecordKey)).size!==a.length) return false;
+  const rows=new Map(b.map(x=>[syncRecordKey(x),x]));
+  if(rows.size!==b.length) return false;
+  return a.every(x=>stable(x)===stable(rows.get(syncRecordKey(x))));
+}
+function syncOriginal(collection,object){
+  return GLOBAL_COLLECTIONS.includes(collection)?DB[collection]:DB[collection].filter(x=>syncBelongs(x,object));
+}
+// Device connection parameters do not participate in conflict resolution.
+function syncForServer(collection,merged,remote){
+  if(collection!=='settings') return merged;
+  const result={...merged};
+  for(const k of ['supabaseUrl','supabaseKey','syncEnabled','syncBucket']){
+    if(remote && k in remote) result[k]=remote[k]; else delete result[k];
+  }
+  return result;
+}
+function syncNeedsRepair(collection,object,payload){
+  return object!=='global' && !GLOBAL_COLLECTIONS.includes(collection) && payload.some(x=>!x.objectId);
+}
+const syncVersions=new Map();
+function syncVersionKey(collection,object){
+  return JSON.stringify([DB.settings.supabaseUrl,collection,object]);
+}
+function syncReceive(collection,object,payload,force=false,version=0){
+  const key=syncVersionKey(collection,object);
+  if(version && version<(syncVersions.get(key)||0)) return {changed:false,needsPush:false,skipped:true};
+  const remote=syncRemote(collection,object,payload);
+  const local=syncSlice(collection,object,remote);
+  const merged=mergeSyncPayload(local,remote,collection);
+  syncBaseSet(collection,remote);
+  const changed=!syncEqual(syncOriginal(collection,object),merged);
+  if(changed) syncApply(collection,object,merged);
+  const needsPush=syncNeedsRepair(collection,object,payload) || !syncEqual(syncForServer(collection,merged,remote),remote);
+  if(needsPush&&!force) schedulePush(collection,object);
+  if(version) syncVersions.set(key,version);
+  return {changed,needsPush};
+}
+
+// Bound each PostgREST request so a stalled connection cannot block the queue.
+async function syncRequest(query,single=false){
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),45000);
+  try{
+    const request=query.abortSignal(controller.signal);
+    return await (single?request.maybeSingle():request);
+  }finally{clearTimeout(timeout)}
+}
+async function syncWrite(collection,objKey,client){
+  const valid=()=>client===sb && syncClientUrl===DB.settings.supabaseUrl && syncClientKey===DB.settings.supabaseKey;
   const updatedBy = getCurrentUserFullName();
   try{
     for(let attempt=0; attempt<5; attempt++){
-      const localPayload = scoped ? DB[collection].filter(belongs) : DB[collection];
-      const { data: cur, error: readError } = await syncWithTimeout(sb
+      if(!valid()) throw new Error('Подключение изменилось');
+      const snapshot=JSON.stringify(syncSlice(collection,objKey));
+
+      const { data: cur, error: readError } = await syncRequest(client
         .from('sync_data')
         .select('payload, version, updated_at, updated_by, device_id')
         .eq('object_id', objKey)
-        .eq('collection', collection)
-        .maybeSingle());
+        .eq('collection', collection),true);
       if(readError) throw readError;
-      const mergedPayload = mergeSyncPayload(localPayload, cur?.payload, collection);
+      if(!valid()) throw new Error('Подключение изменилось');
+      if(snapshot!==JSON.stringify(syncSlice(collection,objKey))) continue;
+      const versionKey=syncVersionKey(collection,objKey);
+      if(cur && cur.version<(syncVersions.get(versionKey)||0)) continue;
+      const remote=cur?syncRemote(collection,objKey,cur.payload):undefined;
+      const localPayload=syncSlice(collection,objKey,remote);
+      const mergedPayload=mergeSyncPayload(localPayload,remote,collection);
+      const outgoing=syncForServer(collection,mergedPayload,remote);
+      const unchanged=cur && !syncNeedsRepair(collection,objKey,cur.payload) && syncEqual(outgoing,remote);
+      const payload=objKey==='global' && !GLOBAL_COLLECTIONS.includes(collection) && cur
+        ?cur.payload.filter(x=>!syncBelongs(x,objKey)).concat(outgoing):outgoing;
       const row = {
-        object_id: objKey, collection, payload: mergedPayload,
+        object_id: objKey, collection, payload,
         updated_at: new Date().toISOString(), updated_by: updatedBy,
         device_id: syncDeviceId, version: (cur?.version||0) + 1
       };
-      let wrote=false;
-      if(cur){
-        let q = sb.from('sync_data').update(row).eq('object_id', objKey).eq('collection', collection);
+      let wrote=unchanged;
+      if(!unchanged && cur){
+        let q = client.from('sync_data').update(row).eq('object_id', objKey).eq('collection', collection);
         q = (cur.version==null) ? q.is('version', null) : q.eq('version', cur.version);
-        const { data: upd, error } = await syncWithTimeout(q.select('version'));
+        const { data: upd, error } = await syncRequest(q.select('version'));
         if(error) throw error;
         wrote = Array.isArray(upd) && upd.length>0;
-      } else {
-        const { error } = await syncWithTimeout(sb.from('sync_data').insert(row));
+      } else if(!cur){
+        const { error } = await syncRequest(client.from('sync_data').insert(row));
         if(!error) wrote=true;
         else if(error.code!=='23505' && !/duplicate key/i.test(error.message||'')) throw error;
       }
       if(wrote){
-        syncBaseSet(collection, mergedPayload);
-        const nextLocal = scoped ? DB[collection].filter(x=>!belongs(x)).concat(mergedPayload) : mergedPayload;
-        if(JSON.stringify(DB[collection]) !== JSON.stringify(nextLocal)){ DB[collection] = nextLocal; save(true); }
-        syncClearDirty(collection);
+        if(!valid()) throw new Error('Подключение изменилось');
+        // Never install a snapshot if another save or Realtime changed this slice.
+        if(snapshot!==JSON.stringify(syncSlice(collection,objKey))) continue;
+        const confirmed=unchanged?cur.version:row.version;
+        if(confirmed<(syncVersions.get(versionKey)||0)) continue;
+        if(confirmed) syncVersions.set(versionKey,confirmed);
+        syncBaseSet(collection,mergedPayload);
+        if(!syncEqual(syncOriginal(collection,objKey),mergedPayload)){
+          syncApply(collection,objKey,mergedPayload);
+          save(true);
+        }
         return {ok:true,merged:JSON.stringify(localPayload)!==JSON.stringify(mergedPayload),attempts:attempt+1};
       }
       syncLog(`↻ ${collection}: конфликт версий, повтор ${attempt+1}`);
@@ -2109,41 +2227,120 @@ async function syncPushCollection(collection){
   }catch(e){
     console.error('[sync] push error', collection, e);
     syncLog(`✗ push ${collection}: ${e.message||e}`);
-    syncMarkDirty(collection);
     return {ok:false,error:e.message||String(e)};
   }
 }
 
-async function syncPushAll(showResult=true, onlyList=null){
-  if(!DB.settings.supabaseUrl || !DB.settings.supabaseKey){
-    if(showResult) showToast('❌ Сначала укажите URL и ключ');
+// Persist only routing information. The payload always comes from the current DB.
+const syncPending = new Map();
+let syncQueueKey='', syncDrain=null, syncWake=null, syncRetry=1500;
+function syncLoadQueue(){
+  const key='su_push_v2:'+DB.settings.supabaseUrl;
+  if(key===syncQueueKey) return;
+  syncQueueKey=key;
+  syncPending.clear();
+  try{
+    const legacy=JSON.parse(SUStorage.getItem('su_dirty_collections')||'[]');
+    for(const [collection,object] of JSON.parse(SUStorage.getItem(key)||'[]')){
+      if(SYNC_COLLECTIONS.includes(collection) && typeof object==='string' &&
+          (!GLOBAL_COLLECTIONS.includes(collection)||object==='global')){
+        syncPending.set(JSON.stringify([collection,object]),{collection,object});
+      }
+    }
+    if(Array.isArray(legacy) && legacy.length){
+      syncEnqueue(legacy);
+      if(SUStorage.getItem(key)) SUStorage.removeItem('su_dirty_collections');
+    }
+  }catch(e){syncLog('Ошибка чтения очереди '+e.message)}
+}
+function syncPersistQueue(){
+  try{SUStorage.setItem(syncQueueKey,'['+[...syncPending.keys()].join(',')+']')}
+  catch(e){syncLog('Ошибка сохранения очереди '+e.message)}
+}
+function syncTargets(collection, selected){
+  if(GLOBAL_COLLECTIONS.includes(collection)) return ['global'];
+  if(selected) return [String(selected)];
+  const ids=new Set(DB.objects.map(o=>String(o.id)).filter(Boolean));
+  for(const row of DB[collection]) if(row.objectId) ids.add(String(row.objectId));
+  if(!ids.size) ids.add('global');
+  return [...ids];
+}
+function syncEnqueue(input,selected=currentObjectId){
+  syncLoadQueue();
+  const jobs=[];
+  for(const collection of input==='*'?SYNC_COLLECTIONS:[].concat(input)){
+    if(!SYNC_COLLECTIONS.includes(collection)) continue;
+    for(const object of syncTargets(collection,selected)){
+      const key=JSON.stringify([collection,object]);
+      // A second save creates a new ticket even while the first is in flight.
+      const job={collection,object};
+      syncPending.set(key,job);
+      jobs.push([key,job]);
+    }
+  }
+  syncPersistQueue();
+  return jobs;
+}
+function syncArm(delay){
+  if(syncWake!==null || !syncIsOn() || !syncPending.size) return;
+  syncWake=setTimeout(()=>{
+    syncWake=null;
+    if(syncIsOn()) syncFlush(false);
+  },delay);
+}
+function schedulePush(collection,selected=currentObjectId){
+  if(!syncIsOn()) return;
+  syncEnqueue(collection,selected);
+  syncArm(1500);
+}
+async function syncFlush(manual){
+  if(syncDrain) return syncDrain;
+  syncLoadQueue();
+  if(!syncPending.size) return;
+  if(!syncInitClient()){syncArm(15000);return}
+  const client=sb, queueKey=syncQueueKey;
+  clearTimeout(syncWake);syncWake=null;
+  syncDrain=(async()=>{
+    const failed=new Set();
+    while(client===sb && queueKey===syncQueueKey && (manual||syncIsOn())){
+      const batch=[...syncPending].filter(([key])=>!failed.has(key));
+      if(!batch.length) break;
+      for(const [key,job] of batch){
+        if(client!==sb || queueKey!==syncQueueKey || (!manual&&!syncIsOn())) return;
+        if(syncPending.get(key)!==job) continue;
+        const result=await syncWrite(job.collection,job.object,client);
+        job.result=result;
+        if(!result.ok){failed.add(key);continue}
+        if(syncPending.get(key)===job){
+          syncPending.delete(key);
+          syncPersistQueue();
+        }
+      }
+    }
+  })().finally(()=>{
+    syncDrain=null;
+    syncRetry=syncPending.size?Math.min(60000,syncRetry*2):1500;
+    syncArm(syncRetry);
+  });
+  return syncDrain;
+}
+async function syncPushCollection(collection){
+  const jobs=syncEnqueue(collection);
+  await syncFlush(true);
+  const ok=jobs.length>0 && jobs.every(([key])=>!syncPending.has(key));
+  return {ok,merged:jobs.some(([,job])=>job.result?.merged)};
+}
+async function syncPushAll(showResult=true){
+  if(!DB.settings.supabaseUrl||!DB.settings.supabaseKey||(!showResult&&!syncIsOn())){
+    if(showResult) showToast('Сначала укажите URL и ключ');
     return;
   }
-  if(!syncInitClient()){ if(showResult) showToast('❌ Не удалось создать клиент Supabase'); return; }
-  if(syncPushing){ syncPushQueued=true; if(showResult) showToast('⏳ Уже идёт'); return; }
-  syncPushing=true;
+  syncEnqueue('*');
   if(showResult) showToast('☁️ Отправка...');
-  let ok=0, fail=0;
-  const list = (Array.isArray(onlyList) && onlyList.length)
-    ? onlyList.filter(c=>SYNC_COLLECTIONS.includes(c))
-    : SYNC_COLLECTIONS;
-  try{
-    for(const c of list){
-      const r = await syncPushCollection(c);
-      if(r.ok) ok++; else fail++;
-    }
-  } finally {
-    // Флаг снимается всегда — иначе один зависший запрос навсегда блокирует отправку.
-    syncPushing=false;
-    syncPushQueued=false;
-    syncLog(`push all: ok=${ok} fail=${fail}`);
-    if(showResult) showToast(fail?`⚠️ Отправлено ${ok}, ошибок ${fail}`:`✅ Отправлено ${ok} коллекций`);
-    if(syncDirtyList().length){
-      syncScheduleRetry();
-    } else {
-      syncRetryDelay=15000;
-    }
-  }
+  await syncFlush(showResult);
+  const count=syncPending.size;
+  syncLog('sync-v19 · Осталось в очереди '+count);
+  if(showResult) showToast(count?'⚠️ В очереди '+count:'✅ Отправлено');
 }
 
 /* ---- СИНХРОНИЗАЦИЯ БЕЗ ЗАТИРАНИЯ ---- */
@@ -2160,9 +2357,18 @@ function syncMergeRecord(localRec, serverRec){
   const lt=syncRecordTs(localRec), st=syncRecordTs(serverRec);
   if(st>lt) return serverRec;
   if(lt>st) return localRec;
-  // With equal/unknown timestamps prefer the local copy to protect an unsent edit.
-  // Deletion tombstones with an explicit timestamp already win via syncRecordTs().
-  return localRec;
+  // Ties converge on the committed copy. Never resurrect an equal-time
+  // tombstone. Keep both versions locally if their contents conflict.
+  if(localRec.deleted && !serverRec.deleted) return localRec;
+  if(!serverRec.deleted){
+    let selected=serverRec;
+    for(const field of ['contact','text']){
+      if(typeof localRec[field]==='string' && localRec[field].trim() && !String(serverRec[field]??'').trim())
+        selected={...selected,[field]:localRec[field]};
+    }
+    return selected;
+  }
+  return serverRec;
 }
 function canonicalizeSyncArray(arr){
   const map=new Map();
@@ -2177,23 +2383,22 @@ function canonicalizeSyncArray(arr){
   return Array.from(map.values());
 }
 /* База для настроек: последнее состояние, согласованное с сервером (на этом устройстве). */
-const SYNC_OBJECT_DEFAULTS={settings:{fuelPrice:65,workerRate:450,supabaseUrl:'',supabaseKey:'',syncBucket:'stroyuchet',syncEnabled:false}};
-function syncBaseGet(c){try{const v=SUStorage.getItem('su_sync_base_'+c);return v?JSON.parse(v):null}catch(e){return null}}
+function syncBaseGet(c){try{const v=SUStorage.getItem('su_sync_base_v2_'+DB.settings.supabaseUrl+'_'+c);return v?JSON.parse(v):null}catch(e){return null}}
 function syncBaseSet(c,payload){
   if(!c||!payload||typeof payload!=='object'||Array.isArray(payload))return;
-  try{SUStorage.setItem('su_sync_base_'+c,JSON.stringify(payload))}catch(e){}
+  try{SUStorage.setItem('su_sync_base_v2_'+DB.settings.supabaseUrl+'_'+c,JSON.stringify(payload))}catch(e){}
 }
 function mergeSyncObject(localObj, serverObj, collection){
   const l=localObj||{}, sv=serverObj||{}, base=collection?syncBaseGet(collection):null;
-  const def=SYNC_OBJECT_DEFAULTS[collection]||{}, J=x=>JSON.stringify(x), out={};
+  const J=x=>JSON.stringify(x), out={};
   new Set(Object.keys(sv).concat(Object.keys(l))).forEach(k=>{
     const lv=l[k], svv=sv[k];
     if(svv===undefined){ out[k]=lv; return; }
     if(lv===undefined){ out[k]=svv; return; }
-    // Локальное значение побеждает, только если его меняли с последней синхронизации.
-    // Без базы (первая синхронизация) значения по умолчанию уступают серверу.
-    const changedLocally = base ? J(lv)!==J(base[k]) : (!(k in def) || J(lv)!==J(def[k]));
-    out[k] = changedLocally ? lv : svv;
+    // Only publish a local change when the remote field still matches its base.
+    const changedLocally = base ? J(lv)!==J(base[k]) && J(svv)===J(base[k]) : false;
+    const connection=collection==='settings' && ['supabaseUrl','supabaseKey','syncEnabled','syncBucket'].includes(k);
+    out[k] = connection || changedLocally ? lv : svv;
   });
   return out;
 }
@@ -2205,14 +2410,17 @@ function mergeSyncPayload(localPayload, serverPayload, collection){
     localArr.forEach(x=>map.set(syncRecordKey(x),x));
     serverArr.forEach(x=>{
       const k=syncRecordKey(x), old=map.get(k);
+      if(old && syncRecordTs(old)===syncRecordTs(x) && !syncEqual([old],[x])){
+        // Keep the unsent alternative outside the synchronised collections.
+        const key='su_conflict_v1:'+DB.settings.supabaseUrl+':'+collection+':'+k;
+        SUStorage.setItem(key,JSON.stringify({local:old,server:x}));
+      }
       map.set(k,syncMergeRecord(old,x));
     });
     return Array.from(map.values());
   }
   if((localPayload && typeof localPayload==='object') || (serverPayload && typeof serverPayload==='object')){
-    // Settings/prices/config maps are merged key-by-key: a local value wins only
-    // if it was changed on this device since the last sync (see mergeSyncObject).
-    return mergeSyncObject(localPayload, serverPayload, collection);
+    return mergeSyncObject(localPayload,serverPayload,collection);
   }
   return serverPayload!==undefined && serverPayload!==null ? serverPayload : localPayload;
 }
@@ -2244,53 +2452,25 @@ function collectionSize(coll){
   return 0;
 }
 
-async function syncPullCollection(collection, force=false){
-  if(!sb) return {ok:false,error:'no client'};
-  const objKey = syncObjectKey(collection);
+async function syncPullCollection(collection,force=false,objKey=syncObjectKey(collection),client=sb){
+  if(!client || client!==sb) return {ok:false,error:'no client'};
   try{
-    const { data, error } = await syncWithTimeout(sb
+    const before=JSON.stringify(syncSlice(collection,objKey));
+    const { data, error } = await syncRequest(client
       .from('sync_data')
       .select('payload, updated_at, updated_by, device_id, version')
       .eq('object_id', objKey)
-      .eq('collection', collection)
-      .maybeSingle());
+      .eq('collection', collection),true);
     if(error) throw error;
     if(!data){
-      // Записи в облаке ещё нет: локальные данные должны уехать наверх.
-      if(collectionSize(collection) > 0) syncMarkDirty(collection);
-      return {ok:true, skipped:true};
+      if(client===sb && !force && syncSlice(collection,objKey)?.length) schedulePush(collection,objKey);
+      return {ok:true,skipped:true};
     }
 
-    const payloadRows = data.payload;
-    const serverLen = Array.isArray(payloadRows) ? payloadRows.length : (payloadRows && typeof payloadRows === 'object' ? Object.keys(payloadRows).length : 0);
-    const localLen = collectionSize(collection);
-
-    if(serverLen === 0 && localLen > 0 && !force){
-      syncLog(`🛡 ${collection}: на сервере пусто, локально ${localLen} — объединение без потери локальных данных`);
-    }
-    if(data.device_id === syncDeviceId && !force){
-      // В облаке своя же запись — тянуть нечего. Но если на устройстве остались
-      // неотправленные изменения, отправляем их, а не молчим.
-      if(syncDirtyList().includes(collection)) schedulePush(collection);
-      return {ok:true, skipped:true};
-    }
-
-    // The full pull creates one backup before the collection loop. Do not create
-    // another multi-megabyte backup for every collection.
-    const merged = mergeSyncPayload(DB[collection], payloadRows, collection);
-    syncBaseSet(collection, payloadRows);
-    const changed = JSON.stringify(DB[collection]) !== JSON.stringify(merged);
-    const needsPush = JSON.stringify(merged) !== JSON.stringify(payloadRows);
-    DB[collection] = merged;
-
-    syncLog(`↓ ${collection} ← ${objKey} (${data.updated_by||'—'}, локально ${localLen}, сервер ${serverLen}, после объединения ${collectionSize(collection)})`);
-    if(needsPush && !force){
-      syncMarkDirty(collection);
-      schedulePush(collection);
-    } else if(!needsPush){
-      syncClearDirty(collection);
-    }
-    return {ok:true,changed,needsPush,updatedBy:data.updated_by,version:data.version};
+    if(client!==sb || before!==JSON.stringify(syncSlice(collection,objKey))) return {ok:true,skipped:true};
+    const result=syncReceive(collection,objKey,data.payload,force,data.version);
+    if(result.changed) save(true);
+    return {ok:true,...result,updatedBy:data.updated_by,version:data.version};
   }catch(e){
     console.error('[sync] pull error', collection, e);
     syncLog(`✗ pull ${collection}: ${e.message||e}`);
@@ -2308,8 +2488,10 @@ async function syncPullAll(showResult=true){
 
   savePullBackup();
   let ok=0, skip=0, fail=0, protectedCount=0, repaired=0;
-  for(const c of SYNC_COLLECTIONS){
-    const r = await syncPullCollection(c);
+  const selected=currentObjectId, client=sb;
+  for(const c of SYNC_COLLECTIONS) for(const object of syncTargets(c,selected)){
+    if(client!==sb) return;
+    const r = await syncPullCollection(c,false,object,client);
     if(r.ok){
       if(r.skipped) skip++; else ok++;
       if(r.needsPush) { protectedCount++; repaired++; }
@@ -2338,32 +2520,27 @@ function syncSubscribeRealtime(){
   if(!sb) return;
   if(realtimeChannel){ try{sb.removeChannel(realtimeChannel)}catch(e){} realtimeChannel=null; }
   try{
+    const client=sb;
     realtimeChannel = sb
       .channel('sync_data_changes')
       .on('postgres_changes',
         { event:'*', schema:'public', table:'sync_data' },
         async (payloadData)=>{
           const row = payloadData.new || payloadData.old;
-          if(!row) return;
+          if(!row || client!==sb || !syncIsOn()) return;
           if(row.device_id === syncDeviceId) return;
           if(!SYNC_COLLECTIONS.includes(row.collection)) return;
-          const objKey = syncObjectKey(row.collection);
-          if(row.object_id !== objKey && row.object_id !== 'global') return;
-
+          if(!syncTargets(row.collection,currentObjectId).includes(row.object_id)) return;
           try{
-            const merged = mergeSyncPayload(DB[row.collection], row.payload, row.collection);
-            syncBaseSet(row.collection, row.payload);
-            const needsPush = JSON.stringify(merged) !== JSON.stringify(row.payload);
-            const changed = JSON.stringify(DB[row.collection]) !== JSON.stringify(merged);
-            DB[row.collection] = merged;
-            save(true);
+            const {changed,needsPush}=syncReceive(row.collection,row.object_id,row.payload,false,row.version);
+            if(changed) save(true);
             if(changed){
               renderAll();
               updateAllWorkerNamesDatalist();
               refreshStaffDatalists();
               showToast(`☁️ Обновлено: ${row.collection}`);
             }
-            if(needsPush) schedulePush(row.collection);
+
             syncLog(`⚡ realtime merge ${row.collection} (${row.updated_by||'—'}${needsPush?' → сервер будет дополнен':''})`);
           }catch(e){ console.error('[sync] realtime apply', e); }
         })
@@ -2413,6 +2590,8 @@ function syncUnsubscribeRealtime(){
 
 function syncStartAutoPull(){
   syncStopAutoPull();
+  syncLoadQueue();
+  syncArm(1500);
   syncPullTimer = setInterval(async ()=>{
     if(!syncIsOn()) return;
     if(document.hidden) return;
@@ -2508,72 +2687,8 @@ function syncSaveConfig(){
   showToast('💾 Сохранено');
 }
 
-let syncPushDebounce=null;
-let syncPushQueued=false;
-let syncRetryTimer=null;
-let syncRetryDelay=15000;
-const SYNC_DIRTY_KEY='su_dirty_collections';
-
-/* Коллекции, изменения которых ещё не подтверждены сервером.
-   Хранятся в localStorage, поэтому не теряются при закрытии приложения. */
-function syncDirtyList(){
-  try{
-    const v=JSON.parse(SUStorage.getItem(SYNC_DIRTY_KEY)||'[]');
-    return Array.isArray(v)?v.filter(c=>SYNC_COLLECTIONS.includes(c)):[];
-  }catch(e){ return [] }
-}
-function syncDirtySet(list){
-  try{
-    const now=Array.from(new Set((list||[]).filter(c=>SYNC_COLLECTIONS.includes(c))));
-    if(now.length) SUStorage.setItem(SYNC_DIRTY_KEY,JSON.stringify(now));
-    else SUStorage.removeItem(SYNC_DIRTY_KEY);
-  }catch(e){}
-}
-function syncMarkDirty(collection){
-  if(collection==='*'){ syncDirtySet(SYNC_COLLECTIONS); return; }
-  if(!SYNC_COLLECTIONS.includes(collection)) return;
-  const cur=syncDirtyList(); cur.push(collection); syncDirtySet(cur);
-}
-function syncClearDirty(collection){ syncDirtySet(syncDirtyList().filter(c=>c!==collection)); }
-
-/* Любой запрос к Supabase ограничен по времени: зависший (например, при обрыве
-   сети на iPhone) не должен блокировать очередь отправки навсегда. */
-function syncWithTimeout(promise, ms){
-  const limit = (typeof ms==='number'&&ms>0)?ms:20000;
-  return Promise.race([
-    Promise.resolve(promise),
-    new Promise((_,rej)=>setTimeout(()=>rej(new Error('таймаут сети')), limit))
-  ]);
-}
-function syncScheduleRetry(){
-  if(syncRetryTimer) return;
-  const delay=syncRetryDelay;
-  syncRetryTimer=setTimeout(()=>{
-    syncRetryTimer=null;
-    syncRetryDelay=Math.min(Math.round(syncRetryDelay*2),300000);
-    if(syncDirtyList().length) syncFlushDirty();
-  }, delay);
-}
-async function syncFlushDirty(){
-  if(!syncIsOn()) return;
-  if(!sb && !syncInitClient()) return;
-  if(syncPushing){ syncPushQueued=true; return; }
-  const list=syncDirtyList();
-  if(!list.length) return;
-  await syncPushAll(false, list);
-}
-function schedulePush(collection){
-  if(!syncIsOn()) return;
-  if(Array.isArray(collection)) collection.forEach(c=>syncMarkDirty(c));
-  else syncMarkDirty(collection);
-  // Короткая задержка: при закрытии приложения сразу после сохранения данные
-  // уже помечены как неотправленные и уйдут при следующем запуске.
-  if(syncPushDebounce) clearTimeout(syncPushDebounce);
-  syncPushDebounce = setTimeout(()=>{
-    syncPushDebounce=null;
-    syncFlushDirty();
-  }, 400);
-}
+function syncDirtyList(){return [...new Set([...syncPending.values()].map(job=>job.collection))]}
+async function syncFlushDirty(){if(syncIsOn()) await syncFlush(false)}
 
 /* ---- Подключение телефона: ссылка/QR с настройками синхронизации ---- */
 function syncB64Enc(str){return btoa(unescape(encodeURIComponent(str))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')}
@@ -3039,6 +3154,7 @@ async function migratePhotosToStorage(){
    СОХРАНЕНИЕ
    ============================================================ */
 function save(skipPush){
+  if(!skipPush && syncIsOn()) syncStampEdits();
   try{recalcShiftTotals()}catch(e){console.warn('recalcShiftTotals',e)}
   let quotaHit=false;
   Object.keys(LS).forEach(k=>{
