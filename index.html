@@ -1130,11 +1130,12 @@ tr.day-sep td{background:var(--hover);font-weight:700;font-size:12px;color:var(-
       <input type="file" id="evPhotoCamera" accept="image/*" capture="environment" multiple hidden onchange="handlePhotos(event)">
       <input type="file" id="evPhotoGallery" accept="image/*" multiple hidden onchange="handlePhotos(event)">
       <div class="actions">
-        <button class="btn btn-ghost btn-sm" onclick="document.getElementById('evPhotoCamera').click()">📷 Камера</button>
-        <button class="btn btn-ghost btn-sm" onclick="document.getElementById('evPhotoGallery').click()">🖼 Выбрать несколько</button>
-        <span class="photo-note" id="evPhotosCount"></span>
+        <button class="btn btn-ghost btn-sm" type="button" data-work-picker onclick="document.getElementById('evPhotoCamera').click()">📷 Камера</button>
+        <button class="btn btn-ghost btn-sm" type="button" data-work-picker onclick="document.getElementById('evPhotoGallery').click()">🖼 Выбрать несколько</button>
+        <span class="photo-note" id="evPhotosCount" role="status" aria-live="polite"></span>
         <button class="btn btn-ghost btn-sm" onclick="aiCaptionWorkPhotos()">🤖 Подписать</button>
       </div>
+      <div id="evPhotoErrors" role="alert"></div>
     </div>
     <div class="dyn-block">
       <div class="settings-row" style="border:none;padding:0">
@@ -2029,7 +2030,7 @@ let realtimeChannel=null;
 function syncIsOn(){ return !!(DB.settings.syncEnabled && DB.settings.supabaseUrl && DB.settings.supabaseKey); }
 function storageBucketName(){ return DB.settings.syncBucket || 'stroyuchet'; }
 
-const SU_BUILD='v19-sync';
+const SU_BUILD='v19-photos';
 const syncLogMem=[];
 function syncLog(msg){
   try{syncLogMem.unshift(new Date().toLocaleTimeString('ru-RU')+' '+String(msg).slice(0,200));if(syncLogMem.length>20)syncLogMem.length=20}catch(e){}
@@ -3349,6 +3350,7 @@ let itrPickerSelected=new Set();
 let editingHiddenAct=null,editingDiary=null,editingIssue=null,editingConcrete=null,editingBriefing=null,editingFloorPlan=null,editingBudget=null,editingJournal=null;
 
 function closeModal(){
+  workDraft=null;
   document.querySelectorAll('.modal').forEach(m=>{if(m.id!=='modal-doc-viewer')m.classList.remove('open')});
   document.body.classList.remove('modal-open');
   editing={event:null,fueling:null,timesheet:null,material:null,plan:null,doc:null};
@@ -3458,18 +3460,123 @@ async function compressImage(file,maxSize=1280,quality=0.72){return new Promise(
 function fileToDataURL(file){return new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result);r.onerror=rej;r.readAsDataURL(file)})}
 function viewPhoto(src){document.getElementById('photoViewerImg').src=src;document.getElementById('photoViewer').classList.add('open')}
 
-async function handlePhotos(e){
-  const files = Array.from(e.target.files||[]);
-  if(!files.length) return;
-  showToast('⏳ Загрузка ' + files.length + ' фото...');
-  const urls = await uploadFilesArray(files, 'events/photos', {maxSize:1600, quality:0.82});
-  pendingPhotos.push(...urls);
-  renderPendingPhotos();
-  e.target.value = '';
-  showToast('✅ Загружено: ' + urls.length);
-  buzz();
+// A draft belongs to exactly one opening of the work form, even for a new event.
+let workDraft=null;
+function startWorkDraft(ev){
+  pendingPhotos=Array.isArray(ev?.photos)?ev.photos.slice():[];
+  workDraft={eventId:editing.event,objectId:currentObjectId,original:pendingPhotos.slice(),
+    photos:pendingPhotos,queue:Promise.resolve(),total:0,done:0,errors:[],saving:false};
+  updateWorkPhotoStatus();
+}
+function workDraftActive(d){
+  return !!d && workDraft===d && editing.event===d.eventId && currentObjectId===d.objectId;
+}
+function updateWorkPhotoStatus(){
+  const d=workDraft;
+  if(!d)return;
+  const busy=d.done<d.total;
+  const local=d.photos.filter(x=>typeof x==='string' && x.startsWith('data:')).length;
+  const parts=['Прикреплено '+d.photos.length];
+  if(busy)parts.unshift('Обработано '+d.done+' из '+d.total);
+  if(d.photos.length>local)parts.push('в облаке '+(d.photos.length-local));
+  if(local)parts.push('внутри записи '+local);
+  if(d.errors.length)parts.push('ошибок '+d.errors.length);
+  const count=document.getElementById('evPhotosCount');
+  count.textContent=busy||d.photos.length||d.errors.length?parts.join(' · '):'Можно выбрать сразу несколько фото';
+  const saveBtn=document.getElementById('eventSaveBtn');
+  saveBtn.disabled=d.saving;
+  saveBtn.textContent=d.saving&&busy?'Жду фото ('+d.done+'/'+d.total+')':'Сохранить';
+  for(const id of ['evPhotoCamera','evPhotoGallery'])document.getElementById(id).disabled=d.saving;
+  for(const btn of document.querySelectorAll('#modal-event [data-work-picker]'))btn.disabled=d.saving;
+  const errors=document.getElementById('evPhotoErrors');
+  errors.replaceChildren();
+  for(const file of d.errors){
+    const row=document.createElement('div');
+    row.className='actions';
+    const label=document.createElement('span');
+    label.textContent='Не удалось прочитать «'+(file.name||'Фото')+'»';
+    row.appendChild(label);
+    for(const retry of [true,false]){
+      const btn=document.createElement('button');
+      btn.type='button';btn.className='btn btn-ghost btn-sm';
+      btn.textContent=retry?'Повторить':'Пропустить';
+      btn.disabled=d.saving;
+      btn.onclick=()=>{
+        if(!workDraftActive(d)||d.saving)return;
+        const index=d.errors.indexOf(file);
+        if(index<0)return;
+        d.errors.splice(index,1);
+        if(retry)queueWorkPhotos(d,[file]);else updateWorkPhotoStatus();
+      };
+      row.appendChild(btn);
+    }
+    errors.appendChild(row);
+  }
+}
+async function workPhotoTimeout(promise,ms){
+  let timer;
+  try{
+    return await Promise.race([promise,new Promise((_,reject)=>{
+      timer=setTimeout(()=>reject(new Error('Истекло время обработки фото')),ms);
+    })]);
+  }finally{clearTimeout(timer)}
+}
+async function prepareWorkPhoto(d,file){
+  const online=syncIsOn() && sb;
+  // Keep a readable JPEG if Storage is offline or the public URL fails.
+  const jpeg=await workPhotoTimeout(compressImage(file,online?1600:1024,online?0.82:0.6),25000);
+  if(!jpeg?.startsWith('data:image/jpeg;base64,')||jpeg.length<30)throw new Error('Пустое фото');
+  if(!online||!workDraftActive(d))return jpeg;
+  try{
+    const blob=await workPhotoTimeout(dataUrlToBlob(jpeg),8000);
+    if(!workDraftActive(d)||sb!==online)return jpeg;
+    const name=(file.name||'photo').replace(/\.[^.]+$/,'')+'.jpg';
+    const {url}=await workPhotoTimeout(uploadFileToStorage(blob,name,'events/photos'),25000);
+    if(!workDraftActive(d)||sb!==online||!url)return jpeg;
+    const loaded=await workPhotoTimeout(new Promise(resolve=>{
+      const img=new Image();
+      img.onload=()=>resolve(img.naturalWidth>0);
+      img.onerror=()=>resolve(false);
+      img.src=url;
+    }),8000);
+    return loaded?url:jpeg;
+  }catch{return jpeg}
+}
+function queueWorkPhotos(d,files){
+  d.total+=files.length;
+  updateWorkPhotoStatus();
+  d.queue=d.queue.then(async()=>{
+    for(const file of files){
+      if(workDraft!==d)return;
+      try{
+        if(!workDraftActive(d))throw new Error('Смена объекта');
+        const src=await prepareWorkPhoto(d,file);
+        if(!workDraftActive(d))throw new Error('Смена объекта');
+        if(workDraft!==d)return;
+        d.photos.push(src);
+      }catch{
+        if(workDraft!==d)return;
+        d.errors.push(file);
+      }
+      d.done++;
+      renderPendingPhotos();
+    }
+    if(workDraftActive(d) && d.done===d.total && !d.saving){
+      if(d.errors.length)showToast('Проверьте фото с ошибками');
+      else if(d.photos.some(x=>typeof x==='string' && x.startsWith('data:')))showToast('Фото без облачной ссылки будут встроены в запись');
+      else showToast('Фото загружены в облако');
+    }
+  });
+  return d.queue;
+}
+function handlePhotos(e){
+  const files=Array.from(e.target.files||[]);
+  e.target.value='';
+  if(!files.length||!workDraftActive(workDraft)||workDraft.saving)return;
+  return queueWorkPhotos(workDraft,files);
 }
 function removePendingPhoto(i){
+  if(!workDraftActive(workDraft)||workDraft.saving)return;
   if(i<0||i>=pendingPhotos.length)return;
   if(!confirm('Удалить фотографию?'))return;
   pendingPhotos.splice(i,1);
@@ -3477,6 +3584,7 @@ function removePendingPhoto(i){
   buzz();
 }
 function renderPendingPhotos(){
+  updateWorkPhotoStatus();
   const el=document.getElementById('evPhotosPreview');
   if(!el)return;
   el.innerHTML=pendingPhotos.map((src,i)=>`<div class="photo-thumb"><img src="${src}" class="photo-preview-img"><button type="button" class="photo-del" data-photo-index="${i}" title="Удалить фотографию">✕</button></div>`).join('');
@@ -3486,8 +3594,7 @@ function renderPendingPhotos(){
     e.stopPropagation();
     removePendingPhoto(Number(btn.dataset.photoIndex));
   }));
-  const c=document.getElementById('evPhotosCount');
-  if(c)c.textContent=pendingPhotos.length?`Добавлено фото: ${pendingPhotos.length}`:'Можно выбрать сразу несколько фото'
+
 }
 async function deleteWorkPhoto(eventId,index){
   const ev=DB.events.find(x=>String(x.id)===String(eventId));
@@ -3500,7 +3607,11 @@ async function deleteWorkPhoto(eventId,index){
   renderPhotoDiary();
   renderWorks();
   if(editing.event&&String(editing.event)===String(eventId)){
-    pendingPhotos=[...ev.photos];
+    if(workDraft){
+      const idx=pendingPhotos.indexOf(url);
+      if(idx>=0)pendingPhotos.splice(idx,1);
+      workDraft.original=ev.photos.slice();
+    }else pendingPhotos=ev.photos.slice();
     renderPendingPhotos();
   }
   const path=storagePathFromUrl(url);
@@ -4691,7 +4802,7 @@ function openEventModal(editId=null){
   if(ev&&ev.materials&&ev.materials.length)ev.materials.forEach(x=>addMatRow(x));
   else addMatRow();
 
-  pendingPhotos=ev&&ev.photos?[...ev.photos]:[];
+  startWorkDraft(ev);
   renderPendingPhotos();updateEquipTotal();updateWorkersTotal();updateMatTotal();
   setWorkExecutor(ev?(ev.executorType||'own'):'own');
   refreshContractorSelect();
@@ -4712,7 +4823,51 @@ function openEventModal(editId=null){
   }
   document.getElementById('modal-event').classList.add('open');document.body.classList.add('modal-open');
 }
-function saveEvent(){
+async function saveEvent(){
+  const d=workDraft;
+  if(!d||d.saving)return;
+  if(!val('evObject')&&!val('evDesc'))return alert('Заполните объект или описание');
+  d.saving=true;
+  try{
+    updateWorkPhotoStatus();
+    if(d.done<d.total)await d.queue;
+    if(workDraft!==d)return;
+    if(!workDraftActive(d))return alert('Объект изменился. Вернитесь к исходному объекту перед сохранением.');
+    if(d.errors.length||d.done!==d.total){
+      document.getElementById('evPhotoErrors').scrollIntoView({block:'center'});
+      return showToast('Повторите загрузку или пропустите фото с ошибкой');
+    }
+    if(d.eventId!=null){
+      const current=DB.events.find(x=>x.id===d.eventId);
+      if(!current||current.deleted)return alert('Работа удалена. Сохранение отменено.');
+      // Apply our additions and removals to the latest list, including remote edits.
+      const latest=Array.isArray(current.photos)?current.photos:[];
+      if(latest.length!==d.original.length || latest.some((src,i)=>src!==d.original[i])){
+        const added=d.photos.slice();
+        const merged=latest.slice();
+        for(const src of d.original){
+          const i=added.indexOf(src);
+          if(i>=0)added.splice(i,1);
+          else{
+            const j=merged.indexOf(src);
+            if(j>=0)merged.splice(j,1);
+          }
+        }
+        pendingPhotos=merged.concat(added);
+        d.photos=pendingPhotos;
+      }
+    }
+    const embedded=d.photos.filter(src=>typeof src==='string' && src.startsWith('data:')).length;
+    commitWorkEvent();
+    if(workDraft!==d && embedded)showToast('В запись встроено фото без облачной ссылки — '+embedded);
+  }catch(err){
+    console.error('Ошибка сохранения работы',err);
+    showToast('Ошибка сохранения. Проверьте запись и снимки.');
+  }finally{
+    if(workDraft===d){d.saving=false;updateWorkPhotoStatus()}
+  }
+}
+function commitWorkEvent(){
   const ev={
     id:editing.event||uid(),
     date:val('evDate'), status:val('evStatus'),
